@@ -192,6 +192,8 @@ func serveControlsUI(ctx context.Context, bus string, api *yamAPI, d yamDevice, 
 		}
 	}
 	c := &sharedController{cfg: cfg, receiver: r, station: station, ledCount: ledCount, rendererUpdate: observer, spectrum: spectrum}
+	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock"}
+	defer c.playbackLock.release()
 	c.device = d
 	c.preview = &ledPreview{}
 	previewCtx, stopPreview := context.WithCancel(ctx)
@@ -416,21 +418,19 @@ func controlsPreflight(ctx context.Context, api *yamAPI, d yamDevice, cfg *contr
 		NativePlayer bool `json:"native_player"`
 		AliceButton  bool `json:"alice_button"`
 	}
-	if cfg.Voice || cfg.Ducking || cfg.LEDs || cfg.NativePlayer {
+	needsSpeech := cfg.Voice || cfg.Ducking || cfg.LEDs
+	if needsSpeech || cfg.NativePlayer {
 		if err := api.requestContext(ctx, "GET", "/media", nil, &caps); err != nil {
 			return fmt.Errorf("speech-enabled YAM required: %w", err)
 		}
-		if caps.Version != 1 || !caps.Speech || cfg.Voice && !caps.Commands || cfg.LEDs && !caps.LED {
+		if caps.Version != 1 || needsSpeech && !caps.Speech || cfg.Voice && !caps.Commands || cfg.LEDs && !caps.LED {
 			return errors.New("missing YAM speech runtime capability/permission")
 		}
 	}
 	if cfg.NativePlayer {
 		// Stock firmware ships the Quasar CLI, emulators usually do not. A
 		// missing optional handover must not take the whole receiver down.
-		if !cfg.Voice {
-			cfg.NativePlayer = false
-			fmt.Println("shared controls: native player disabled: voice is off")
-		} else if _, err := lunaServerRoot(api.base); err == nil {
+		if _, err := lunaServerRoot(api.base); err == nil {
 			if !caps.NativePlayer {
 				cfg.NativePlayer = false
 				fmt.Println("shared controls: native player disabled: Luna native-player capability unavailable")

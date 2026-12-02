@@ -305,6 +305,9 @@ type sharedController struct {
 	remoteDeadline              time.Time
 	seen                        map[string]time.Time
 	broadcast                   func(context.Context, int) error
+	playbackLock                *playbackLock
+	playbackPausedNative        bool
+	playbackRetryAt             time.Time
 	native                      nativePauser
 	nativeLive                  bool
 	nativeArmUntil              time.Time
@@ -597,6 +600,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		fmt.Fprintf(os.Stderr, "volume timing: receiver state=%s success=%t\n", elapsed.Round(time.Millisecond), err == nil)
 	}
 	if err != nil {
+		c.playbackLock.release()
 		c.preview.gate(now, false, "receiver unavailable")
 		c.buttonSession.Store(false)
 		c.audioActive = false
@@ -611,6 +615,10 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		return errors.New("invalid AirPlay volume")
 	}
 	if s.Client != c.client {
+		if c.client != "" && s.Client != "" {
+			c.playbackPausedNative = false
+			c.playbackRetryAt = time.Time{}
+		}
 		// A changed sender must never receive a stale resume or volume request.
 		c.client = s.Client
 		c.pausedUntil = time.Time{}
@@ -628,6 +636,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.releaseNative()
 		}
 	}
+	playbackErr := c.playbackHandoff(ctx, s, now)
 	if !s.Available || s.Client == "" {
 		// The sender's control channel is gone: a remembered pause must not keep
 		// the indication lit after AirPlay has left.
@@ -739,7 +748,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			reason = "volume overlay"
 		}
 		c.preview.gate(now, c.cfg.LEDs && c.aliceIdle && !c.ledSuspended && !now.Before(c.ledQuietUntil), reason)
-		return errors.Join(nativeErr, volumeErr)
+		return errors.Join(playbackErr, nativeErr, volumeErr)
 	}
 	// Sender feedback must not gate unrelated indication. Repaint slowly after
 	// native volume has settled: its overlay can replace our one-shot frame.
@@ -783,7 +792,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.ledOwned = true
 			c.ledState = "playing"
 			c.ledRefreshAt = now.Add(100 * time.Millisecond)
-			return errors.Join(nativeErr, volumeErr)
+			return errors.Join(playbackErr, nativeErr, volumeErr)
 		}
 		if indication {
 			// Framebuffer rings paint a whole frame. The spectrum tap owns the
@@ -795,10 +804,10 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 						// The vendor LED thread could not be leased. Do not
 						// fight it with a write or paint over its animation.
 						c.ledOwned, c.ledState = false, ""
-						return errors.Join(nativeErr, volumeErr)
+						return errors.Join(playbackErr, nativeErr, volumeErr)
 					}
 					aliceButtonDebug("led: indicate failed: %v", err)
-					return errors.Join(volumeErr, err)
+					return errors.Join(playbackErr, nativeErr, volumeErr, err)
 				}
 				aliceButtonDebug("led: framebuffer state=%s level=%d", state, level)
 				c.ledOwned, c.ledState = true, state
@@ -821,7 +830,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.ledMu.Unlock()
 			if err != nil {
 				aliceButtonDebug("led: colors failed: %v", err)
-				return errors.Join(volumeErr, err)
+				return errors.Join(playbackErr, nativeErr, volumeErr, err)
 			}
 			aliceButtonDebug("led: ring state=%s level=%d", state, level)
 			c.ledOwned = true
@@ -830,7 +839,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.ledRefreshAt = now.Add(500 * time.Millisecond)
 		}
 	}
-	return errors.Join(nativeErr, volumeErr)
+	return errors.Join(playbackErr, nativeErr, volumeErr)
 }
 
 // releaseNative ends a handover and terminates the SDK session; it is called
