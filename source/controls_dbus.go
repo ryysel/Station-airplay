@@ -22,14 +22,18 @@ const (
 	receiverStateCacheLimit = 5 * time.Second
 )
 
-type dbusReceiver struct{ conn *dbus.Conn }
+type dbusReceiver struct {
+	conn           *dbus.Conn
+	statusFailures int
+	statusRetryAt  time.Time
+}
 
 func openReceiver(bus string) (*dbusReceiver, error) {
 	c, err := dbus.Connect("unix:path=" + bus)
 	if err != nil {
 		return nil, err
 	}
-	return &dbusReceiver{c}, nil
+	return &dbusReceiver{conn: c}, nil
 }
 func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	o := r.conn.Object(receiverBusName, "/org/gnome/ShairportSync")
@@ -76,9 +80,20 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	var client string
 	// Best effort: an optional status method must not discard properties
 	// that were already read. Classic metadata remains the fallback.
-	call, done := context.WithTimeout(ctx, receiverCallTimeout)
-	err = o.CallWithContext(call, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
-	done()
+	// A wedged status handler blocks shairport's main loop for everyone, so
+	// after a timeout stop asking for a while instead of every tick.
+	if time.Now().After(r.statusRetryAt) {
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		statusErr := o.CallWithContext(call, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
+		done()
+		if statusErr != nil {
+			r.statusFailures++
+			r.statusRetryAt = time.Now().Add(receiverCallTimeout * time.Duration(1<<min(r.statusFailures, 6)))
+		} else {
+			r.statusFailures = 0
+			r.statusRetryAt = time.Time{}
+		}
+	}
 	if err == nil && version == 1 && modern && client != "" {
 		s.Connected = true
 		s.Client = client
