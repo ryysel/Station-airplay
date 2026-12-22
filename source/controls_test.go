@@ -333,3 +333,64 @@ func TestMissingControlsConfigDisablesControls(t *testing.T) {
 		t.Fatal("malformed configuration must still fail")
 	}
 }
+
+func TestControlStateCacheAndFailureBudget(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	if err := c.tick(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("healthy tick did not establish session")
+	}
+	r.fail = true
+	c.lastStateAt = time.Now()
+	if err := c.tick(ctx, now.Add(time.Second)); err != nil {
+		t.Fatalf("fresh cache must hide one failure: %v", err)
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("one timeout reset the session")
+	}
+	c.lastStateAt = time.Now().Add(-10 * time.Second)
+	if err := c.tick(ctx, now.Add(10*time.Second)); err == nil {
+		t.Fatal("expired cache must report the failure")
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("second consecutive failure reset the session")
+	}
+	for i := 0; i < 3 && c.active; i++ {
+		_ = c.tick(ctx, now.Add(time.Duration(11+i)*time.Second))
+	}
+	if c.volumeReady {
+		t.Fatal("repeated failures did not reset the session")
+	}
+}
+
+func TestControlDuckRenewsBeforeStateFailure(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	c.active = true
+	c.speechFreshUntil = now.Add(time.Hour)
+	c.duckUntil = now.Add(time.Hour)
+	r.fail = true
+	before := len(r.gains)
+	if err := c.tick(ctx, now); err == nil {
+		t.Fatal("receiver failure not reported")
+	}
+	if len(r.gains) != before+1 || r.gains[len(r.gains)-1][0] != 20 {
+		t.Fatal("duck lease was not renewed before State")
+	}
+}
+
+func TestControlsBackoff(t *testing.T) {
+	for failures, want := range map[int]time.Duration{
+		0: 0, 1: 500 * time.Millisecond, 2: time.Second,
+		3: 2 * time.Second, 4: 5 * time.Second, 10: 5 * time.Second,
+	} {
+		if got := controlsBackoff(failures); got != want {
+			t.Fatalf("%d: %s, want %s", failures, got, want)
+		}
+	}
+}

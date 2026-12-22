@@ -14,6 +14,14 @@ import (
 const receiverBusName = "org.gnome.ShairportSync"
 const remoteInterface = receiverBusName + ".RemoteControl"
 
+// A control tick has a 4 s budget shared by several D-Bus calls. Keep each
+// call shorter than that, and keep the last good receiver state briefly so
+// one lost reply does not look like a disconnected sender.
+const (
+	receiverCallTimeout     = 700 * time.Millisecond
+	receiverStateCacheLimit = 5 * time.Second
+)
+
 type dbusReceiver struct{ conn *dbus.Conn }
 
 func openReceiver(bus string) (*dbusReceiver, error) {
@@ -26,8 +34,10 @@ func openReceiver(bus string) (*dbusReceiver, error) {
 func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	o := r.conn.Object(receiverBusName, "/org/gnome/ShairportSync")
 	get := func(iface string) (map[string]dbus.Variant, error) {
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		defer done()
 		var props map[string]dbus.Variant
-		err := o.CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
+		err := o.CallWithContext(call, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
 		return props, err
 	}
 	a, err := get(receiverBusName)
@@ -64,7 +74,11 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	var version uint32
 	var modern bool
 	var client string
-	err = o.CallWithContext(ctx, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
+	// Best effort: an optional status method must not discard properties
+	// that were already read. Classic metadata remains the fallback.
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	err = o.CallWithContext(call, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
+	done()
 	if err == nil && version == 1 && modern && client != "" {
 		s.Connected = true
 		s.Client = client
@@ -306,8 +320,10 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			lastError = time.Now()
 		}
 	}
-	tick := time.NewTicker(controlsTickInterval(c.device))
-	defer tick.Stop()
+	interval := controlsTickInterval(c.device)
+	next := time.NewTimer(interval)
+	defer next.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -326,14 +342,42 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			report(c.button(step, time.Now()))
 			done()
-		case now := <-tick.C:
+		case now := <-next.C:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
-			report(c.tick(step, now))
+			err := c.tick(step, now)
+			report(err)
 			done()
+			if err != nil {
+				failures++
+			} else {
+				failures = 0
+			}
+			delay := interval
+			if backoff := controlsBackoff(failures); backoff > delay {
+				delay = backoff
+			}
+			next.Reset(delay)
 		}
 		if c.rendererUpdate != nil {
 			c.rendererUpdate(c.rendererState(time.Now()))
 		}
+	}
+}
+
+// controlsBackoff spaces retries after a failed control tick: one lost reply
+// should not keep the loop hammering a wedged receiver.
+func controlsBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 0:
+		return 0
+	case failures == 1:
+		return 500 * time.Millisecond
+	case failures == 2:
+		return time.Second
+	case failures == 3:
+		return 2 * time.Second
+	default:
+		return 5 * time.Second
 	}
 }
 

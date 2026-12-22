@@ -282,6 +282,10 @@ type sharedController struct {
 	active                      bool
 	audioActive                 bool
 	client                      string
+	lastState                   receiverState
+	lastStateAt                 time.Time
+	haveState                   bool
+	stateFailures               int
 	pausedUntil                 time.Time
 	duckUntil                   time.Time
 	ledOwned, ledSuspended      bool
@@ -591,28 +595,54 @@ func (c *sharedController) stopButtonSuppression() {
 	}
 }
 
-func (c *sharedController) tick(ctx context.Context, now time.Time) error {
+func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr error) {
 	c.ledPlay.Store(false)
 	started := time.Now()
 	c.ledSolid.Store(false)
+	// Ducking is a stream-gain lease, not station state. Renew or release it
+	// before State so an unresponsive property read cannot outlive the lease.
+	duckErr := c.refreshDucking(ctx, now)
+	defer func() { retErr = errors.Join(retErr, duckErr) }()
 	s, err := c.receiver.State(ctx)
 	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
 		fmt.Fprintf(os.Stderr, "volume timing: receiver state=%s success=%t\n", elapsed.Round(time.Millisecond), err == nil)
 	}
+	stale := false
 	if err != nil {
-		c.playbackLock.release()
-		c.preview.gate(now, false, "receiver unavailable")
-		c.buttonSession.Store(false)
-		c.audioActive = false
-		c.volumeReady = false
-		c.ledOwned = false
-		c.ledState = ""
-		c.ledSuspended = true
-		return err
+		c.stateFailures++
+		switch {
+		case c.haveState && now.Sub(c.lastStateAt) <= receiverStateCacheLimit:
+			// One lost reply is not a disconnected sender. Reuse the last
+			// good state for indication and ducking, but never write volume
+			// or transport commands from it.
+			s = c.lastState
+			stale = true
+			aliceButtonDebug("state: cached receiver state age=%s: %v", now.Sub(c.lastStateAt).Round(time.Millisecond), err)
+		case c.stateFailures < 3:
+			// Keep the previous session flags until the failure repeats.
+			return err
+		default:
+			c.playbackLock.release()
+			c.preview.gate(now, false, "receiver unavailable")
+			c.buttonSession.Store(false)
+			c.audioActive = false
+			c.volumeReady = false
+			c.ledOwned = false
+			c.ledState = ""
+			c.ledSuspended = true
+			return err
+		}
+	} else {
+		c.stateFailures = 0
 	}
 	c.buttonSession.Store(s.Client != "" && s.Available)
 	if !validDB(s.DB) {
 		return errors.New("invalid AirPlay volume")
+	}
+	if !stale {
+		c.lastState = s
+		c.lastStateAt = now
+		c.haveState = true
 	}
 	if s.Client != c.client {
 		if c.client != "" && s.Client != "" {
@@ -636,11 +666,14 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.releaseNative()
 		}
 	}
-	playbackErr := c.playbackHandoff(ctx, s, now)
-	if !s.Available || s.Client == "" {
-		// The sender's control channel is gone: a remembered pause must not keep
-		// the indication lit after AirPlay has left.
-		c.pausedUntil = time.Time{}
+	var playbackErr error
+	if !stale {
+		playbackErr = c.playbackHandoff(ctx, s, now)
+		if !s.Available || s.Client == "" {
+			// The sender's control channel is gone: a remembered pause must not keep
+			// the indication lit after AirPlay has left.
+			c.pausedUntil = time.Time{}
+		}
 	}
 	wasActive := c.active
 	c.audioActive = s.Active
@@ -701,17 +734,6 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 	if !wasActive {
 		c.volumeReady = false
 	}
-	if c.cfg.Ducking && now.Before(c.duckUntil) && now.Before(c.speechFreshUntil) {
-		if err = c.receiver.Gain(ctx, 20, 4500); err != nil {
-			return err
-		}
-	}
-	if c.cfg.Ducking && !c.duckUntil.IsZero() && !now.Before(c.duckUntil) {
-		if err = c.receiver.Gain(ctx, 100, 0); err != nil {
-			return err
-		}
-		c.duckUntil = time.Time{}
-	}
 	var nativeErr error
 	if c.cfg.NativePlayer && c.native != nil && !c.nativeArmUntil.IsZero() {
 		switch {
@@ -737,7 +759,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		}
 	}
 	var volumeErr error
-	if c.cfg.NativeVolume {
+	if c.cfg.NativeVolume && !stale {
 		volumeErr = c.syncVolume(ctx, s, now)
 	}
 	if c.preview.active(now) {
@@ -840,6 +862,25 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		}
 	}
 	return errors.Join(playbackErr, nativeErr, volumeErr)
+}
+
+// refreshDucking renews or releases the stream-gain lease with its own short
+// budget. It runs before State so ducking does not depend on a property read
+// that may never answer.
+func (c *sharedController) refreshDucking(ctx context.Context, now time.Time) error {
+	if !c.cfg.Ducking || c.duckUntil.IsZero() {
+		return nil
+	}
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	if !now.Before(c.duckUntil) {
+		c.duckUntil = time.Time{}
+		return c.receiver.Gain(call, 100, 0)
+	}
+	if now.Before(c.speechFreshUntil) {
+		return c.receiver.Gain(call, 20, 4500)
+	}
+	return nil
 }
 
 // releaseNative ends a handover and terminates the SDK session; it is called

@@ -14,6 +14,9 @@ func TestMiniCandidateTickScope(t *testing.T) {
 		if model == "yandexmini" || model == "YandexStationMini" || model == "yandexmini_2" {
 			want = 100 * time.Millisecond
 		}
+		if model == "yandexstation_2" {
+			want = time.Second
+		}
 		if got := controlsTickInterval(yamDevice{Model: model}); got != want {
 			t.Fatalf("%s: tick %v, want %v", model, got, want)
 		}
