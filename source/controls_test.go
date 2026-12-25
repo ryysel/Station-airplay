@@ -394,3 +394,36 @@ func TestControlsBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestClassicAirPlaySenderVolumeDrivesStation(t *testing.T) {
+	c, r, s := testControls()
+	r.s.Active = true
+	r.s.Available = false // Classic AirPlay ("AirPlay 1") has no DACP availability
+	r.s.Classic = true
+	r.s.Client = "classic-sender"
+	r.s.DB = percentDB(60)
+	s.v = 30
+	now := time.Now()
+	if err := c.tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sets) == 0 || s.sets[0] != 60 {
+		t.Fatalf("classic sender volume did not drive station: %v", s.sets)
+	}
+	if len(r.volumes) != 0 {
+		t.Fatalf("classic sender must not receive AP2 remote volume: %v", r.volumes)
+	}
+	s.v = 80
+	if err := c.tick(context.Background(), now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.tick(context.Background(), now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.volumes) != 0 {
+		t.Fatalf("station change must not publish AP2 volume to classic sender: %v", r.volumes)
+	}
+	if c.lastNative != 80 || c.pendingNative != -1 {
+		t.Fatalf("station level was not remembered: native=%d pending=%d", c.lastNative, c.pendingNative)
+	}
+}

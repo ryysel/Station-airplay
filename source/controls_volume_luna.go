@@ -16,6 +16,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"strconv"
 	"time"
 )
 
@@ -77,6 +79,17 @@ func (v *lunaControlVolume) GetVolume(ctx context.Context) (float64, error) {
 func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, error) {
 	if pct < 0 || pct > 100 {
 		return 0, errors.New("volume must be 0..100")
+	}
+	// Luna's HTTP setter waits for the vendor volume service (~1.5 s on
+	// Station 2). Write the ALSA Master control directly first and keep the
+	// HTTP path as a fallback for models where that control is different or
+	// readback does not match.
+	if err := exec.CommandContext(ctx, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run(); err == nil {
+		if actual, readErr := v.GetVolume(ctx); readErr == nil {
+			if diff := actual - float64(pct); diff <= 5 && diff >= -5 {
+				return actual, nil
+			}
+		}
 	}
 	var applied lunaVolumeState
 	if err := v.api.requestContext(ctx, "POST", "/api/volume/set", map[string]int{"percent": pct}, &applied); err != nil {

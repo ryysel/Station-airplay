@@ -94,10 +94,19 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 			r.statusRetryAt = time.Time{}
 		}
 	}
-	if err == nil && version == 1 && modern && client != "" {
-		s.Connected = true
-		s.Client = client
-		s.Available = true
+	if err == nil && version == 1 && client != "" {
+		if modern {
+			s.Connected = true
+			s.Client = client
+			s.Available = true
+		} else {
+			// AirPlay 1 has no modern event channel, but its RTSP volume
+			// updates still update the RemoteControl AirplayVolume property.
+			s.Classic = true
+			if s.Client == "" {
+				s.Client = client
+			}
+		}
 	}
 	return s, nil
 }

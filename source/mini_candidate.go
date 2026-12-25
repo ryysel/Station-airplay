@@ -14,7 +14,7 @@ func controlsTickInterval(d yamDevice) time.Duration {
 		return 100 * time.Millisecond
 	}
 	if d.Model == "yandexstation_2" {
-		return time.Second
+		return 250 * time.Millisecond
 	}
 	return 500 * time.Millisecond
 }

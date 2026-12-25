@@ -155,6 +155,7 @@ func loadControlsOptional(path string) (*controlsConfig, error) {
 
 type receiverState struct {
 	Active, Available bool
+	Classic           bool // Classic AirPlay ("AirPlay 1") principal connection
 	Connected         bool // receiver-confirmed live AirPlay 2 event channel
 	Client            string
 	PlayerState       string
@@ -899,7 +900,7 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 	// A known new sender level wins after initial handoff. SetVolume still
 	// performs the backend's guarded write and readback; avoid only the
 	// redundant native read before that operation in the same tick budget.
-	if c.volumeReady && s.Available && s.Client != "" && validDB(s.DB) &&
+	if c.volumeReady && (s.Available || s.Classic) && s.Client != "" && validDB(s.DB) &&
 		math.Abs(s.DB-c.lastDB) > 0.01 &&
 		(!c.remotePending || math.Abs(s.DB-c.remoteOldDB) > 0.01) {
 		// A genuinely new phone adjustment supersedes an outstanding handoff.
@@ -946,8 +947,15 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		// Start at the station's current native level, never at a remembered
 		// handset level. Publish it to the sender without writing native volume.
 		// Until its control channel is ready, keep native unchanged and retry.
-		if !s.Available || s.Client == "" {
+		if s.Client == "" || (!s.Available && !s.Classic) {
 			return nil
+		}
+		if !s.Available {
+			// Classic AirPlay (AirPlay 1) has no DACP availability flag, but its
+			// RTSP volume updates still reach AirplayVolume. Let the live sender
+			// volume drive the station instead of waiting for a control channel.
+			c.volumeReady = true
+			return c.applySenderVolume(ctx, s, now)
 		}
 		target := percentDB(native)
 		if math.Abs(s.DB-target) > 0.01 {
@@ -971,6 +979,10 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		// Two stable observations suppress native transition/quantisation noise.
 		if c.pendingNative == native {
 			if !s.Available {
+				// Classic AirPlay has no remote volume notification; remember
+				// the station level so the pending branch does not spin.
+				c.lastNative = native
+				c.pendingNative = -1
 				return nil
 			}
 			fmt.Fprintf(os.Stderr, "volume: station native=%d%% -> sender db=%.2f\n", native, percentDB(native))
