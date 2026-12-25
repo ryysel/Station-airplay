@@ -42,7 +42,7 @@ func TestPreviousAndRestartVoice(t *testing.T) {
 }
 
 func TestPreviousSecondPressGuards(t *testing.T) {
-	for _, mode := range []string{"cancel", "changed", "disconnected", "offline"} {
+	for _, mode := range []string{"cancel", "changed", "disconnected", "offline", "inactive", "changed-transport"} {
 		t.Run(mode, func(t *testing.T) {
 			c, r, _ := testControls()
 			c.client = r.s.Client
@@ -55,10 +55,14 @@ func TestPreviousSecondPressGuards(t *testing.T) {
 				r.s.Client = "other-sender"
 			case "disconnected":
 				r.s.Available = false
+			case "inactive":
+				r.s.Active = false
+			case "changed-transport":
+				r.s.Connected = true
 			case "offline":
 				r.fail = true
 			}
-			if err := c.voiceCommand(ctx, "Previous"); err == nil {
+			if err := c.voiceCommand(ctx, "Previous", "dacp"); err == nil {
 				t.Fatal("missing second-press guard")
 			}
 			if len(r.commands) != 1 {

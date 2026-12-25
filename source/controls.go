@@ -367,12 +367,18 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	c.ledOwned = false // do NOT send Off over Alice's freshly acquired indication.
 	c.ledState = ""
 	c.yieldRing(ctx)
+	var gainErr error
 	if c.cfg.Ducking {
 		c.duckUntil = now.Add(4 * time.Second)
-		if err := c.receiver.Gain(ctx, 20, 4500); err != nil {
-			return err
-		}
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		gainErr = c.receiver.Gain(call, 20, 4500)
+		done()
 	}
+	// Transport still has its own live sender and Luna checks if ducking fails.
+	return errors.Join(gainErr, c.speechTransport(ctx, e, now))
+}
+
+func (c *sharedController) speechTransport(ctx context.Context, e speechEvent, now time.Time) error {
 	if e.InitialSnapshot && e.RequestID != "" {
 		if c.seen == nil {
 			c.seen = make(map[string]time.Time)
@@ -380,11 +386,16 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 		c.seen[e.RequestID] = now
 		return nil
 	}
-	if !c.cfg.Voice || !e.Final || e.RequestID == "" {
+	if !c.cfg.Voice || !e.Final || e.InitialSnapshot {
 		return nil
 	}
 	command := controlPhrase(e.Transcript)
 	if command == "" {
+		aliceButtonDebug("speech: route=unmatched")
+		return nil
+	}
+	if e.RequestID == "" {
+		aliceButtonDebug("speech: route=no-request command=%s", command)
 		return nil
 	}
 	if c.seen == nil {
@@ -401,23 +412,33 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	if len(c.seen) >= 128 {
 		return errors.New("speech deduplication capacity exceeded")
 	}
-	s, err := c.receiver.State(ctx)
+	// A repeated final must not migrate to the next sender, including
+	// when the first event arrived in the middle of a handover.
+	c.seen[e.RequestID] = now
+	// Classic may stop sending audio just before its Pause final. A
+	// matching, available remote can still confirm that pause. Other
+	// commands require playback or an existing resume window.
+	allowPaused := now.Before(c.pausedUntil) || (command == "Pause" && c.audioActive)
+	route, err := c.voiceSender(ctx, allowPaused)
 	if err != nil {
+		aliceButtonDebug("speech: route=%s command=%s", route, command)
 		return err
 	}
-	if !s.Available || s.Client == "" || s.Client != c.client {
-		return errors.New("sender remote is unavailable or changed")
-	}
-	c.seen[e.RequestID] = now // don't replay an ambiguous/timed-out remote command.
 	if err = c.station.ClaimSpeech(ctx, e.RequestID); err != nil {
-		aliceButtonDebug("speech: claim failed: %v", err)
+		aliceButtonDebug("speech: route=%s command=%s claim=failed", route, command)
+		return errors.New("speech claim failed")
+	}
+	// CANCEL_DIALOG can take hundreds of milliseconds. A new sender may
+	// have taken over, even on the same IP with a different transport.
+	if current, err := c.voiceSender(ctx, allowPaused); err != nil || current != route {
+		aliceButtonDebug("speech: route=%s command=%s claim=ok recheck=%s", route, command, current)
+		return errors.New("sender changed or unavailable after speech claim")
+	}
+	if err = c.voiceCommand(ctx, command, route); err != nil {
+		aliceButtonDebug("speech: route=%s command=%s claim=ok dbus=failed", route, command)
 		return err
 	}
-	if err = c.voiceCommand(ctx, command); err != nil {
-		aliceButtonDebug("speech: command=%s failed: %v", command, err)
-		return err
-	}
-	aliceButtonDebug("speech: command=%s sent", command)
+	aliceButtonDebug("speech: route=%s command=%s claim=ok dbus=ok", route, command)
 	if command == "Pause" {
 		c.pausedUntil = now.Add(30 * time.Minute)
 	} else {
@@ -444,10 +465,34 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	return nil
 }
 
+// Only query live state for voice transport. Retained DACP properties alone
+// do not identify a live session after a disconnect.
+func (c *sharedController) voiceSender(ctx context.Context, allowPaused bool) (string, error) {
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	s, err := c.receiver.State(call)
+	if err != nil {
+		return "state-error", err
+	}
+	if s.Client == "" || s.Client != c.client {
+		return "sender-changed", errors.New("sender changed")
+	}
+	if !s.Available {
+		return "no-remote", errors.New("sender remote is unavailable")
+	}
+	if s.Connected {
+		return "ap2", nil
+	}
+	if !s.Active && !allowPaused {
+		return "inactive", errors.New("sender is no longer active")
+	}
+	return "dacp", nil
+}
+
 // Previous normally restarts the current song on the sender. A second press
 // shortly afterwards selects the preceding item. Restart deliberately sends
 // only one press; neither operation enables repeat mode.
-func (c *sharedController) voiceCommand(ctx context.Context, command string) error {
+func (c *sharedController) voiceCommand(ctx context.Context, command, route string) error {
 	if command == "Restart" {
 		return c.receiver.Command(ctx, "Previous")
 	}
@@ -465,11 +510,7 @@ func (c *sharedController) voiceCommand(ctx context.Context, command string) err
 	case <-timer.C:
 	}
 	// Never deliver the second press to a new or disconnected sender.
-	s, err := c.receiver.State(ctx)
-	if err != nil {
-		return err
-	}
-	if !s.Available || s.Client == "" || s.Client != c.client {
+	if current, err := c.voiceSender(ctx, time.Now().Before(c.pausedUntil)); err != nil || current != route {
 		return errors.New("sender changed during previous-track command")
 	}
 	return c.receiver.Command(ctx, "Previous")
@@ -661,7 +702,6 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		c.volumeReady = false
 		c.remotePending = false
 		c.nativeObserved = false
-		c.seen = nil
 		c.ledSuspended = false
 		c.ledState = ""
 		// The button handover is sender-independent and already validated by the
@@ -1104,6 +1144,14 @@ func (c *sharedController) close(ctx context.Context) {
 func (c *sharedController) yieldRing(ctx context.Context) {
 	c.ledMu.Lock()
 	defer c.ledMu.Unlock()
+	if r, ok := c.station.(interface{ ReleaseForSpeech() error }); ok {
+		err := r.ReleaseForSpeech()
+		c.output.record(nil, [4]float64{}, true, err, time.Now())
+		if err != nil {
+			aliceButtonDebug("led: speech release failed: %v", err)
+		}
+		return
+	}
 	c.releaseRing(ctx)
 }
 

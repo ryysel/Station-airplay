@@ -126,7 +126,9 @@ func (r *dbusReceiver) Command(ctx context.Context, command string) error {
 	default:
 		return errors.New("unsupported remote method")
 	}
-	return r.conn.Object(receiverBusName, "/org/gnome/ShairportSync").CallWithContext(ctx, remoteInterface+"."+command, 0).Err
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	return r.conn.Object(receiverBusName, "/org/gnome/ShairportSync").CallWithContext(call, remoteInterface+"."+command, 0).Err
 }
 func (r *dbusReceiver) Volume(ctx context.Context, v float64) error {
 	if !validDB(v) {
@@ -313,7 +315,11 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 		defer done()
 		c.close(stop)
 	}()
-	events := make(chan speechEvent, 8)
+	type speechDelivery struct {
+		event   speechEvent
+		handled chan struct{}
+	}
+	events := make(chan speechDelivery, 8)
 	speechDone := make(chan struct{})
 	if cfg.Voice || cfg.Ducking || cfg.LEDs {
 		go func() {
@@ -322,15 +328,29 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 				var event *speechEvent
 				err := api.requestContext(ctx, "POST", "/speech/next", map[string]any{}, &event)
 				if err == nil && event != nil {
+					delivery := speechDelivery{event: *event}
+					// Luna has one claim slot per plugin. A subsequent poll
+					// returning idle or a different request would invalidate
+					// this final before the control loop can claim it.
+					if cfg.Voice && event.Final && !event.InitialSnapshot && event.RequestID != "" {
+						delivery.handled = make(chan struct{})
+					}
 					select {
-					case events <- *event:
+					case events <- delivery:
 					case <-ctx.Done():
 						return
+					}
+					if delivery.handled != nil {
+						select {
+						case <-delivery.handled:
+						case <-ctx.Done():
+							return
+						}
 					}
 				}
 				if err != nil {
 					select {
-					case events <- speechEvent{Phase: "unavailable"}:
+					case events <- speechDelivery{event: speechEvent{Phase: "unavailable"}}:
 					case <-ctx.Done():
 						return
 					}
@@ -368,10 +388,14 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 				report(c.group(step, bridge, m, time.Now()))
 				done()
 			}
-		case e := <-events:
+		case delivery := <-events:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
-			report(c.speech(step, e, time.Now()))
+			err := c.speech(step, delivery.event, time.Now())
 			done()
+			if delivery.handled != nil {
+				close(delivery.handled)
+			}
+			report(err)
 		case <-buttonEvents:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			report(c.button(step, time.Now()))
