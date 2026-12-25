@@ -478,7 +478,25 @@ func (f *framebufferLED) Release(_ context.Context) error {
 	if f.preview {
 		return nil
 	}
-	return f.detachAnimator()
+	if f.tid == 0 {
+		return f.detachAnimator()
+	}
+	stale := append([]byte(nil), f.lastFrame...)
+	if err := f.detachAnimator(); err != nil {
+		return err
+	}
+	// Normally maind repaints its own frame as soon as led-animator resumes.
+	// On Station 2 its idle state may stay parked in futex_wait instead, leaving
+	// the last AirPlay frame (for example blue lava) on the panel. Check for a
+	// firmware repaint briefly and only clear the stale frame if none arrived.
+	if len(stale) > 0 && f.file != nil {
+		time.Sleep(120 * time.Millisecond)
+		current := make([]byte, len(stale))
+		if n, err := f.file.ReadAt(current, 0); err == nil && n == len(current) && bytes.Equal(current, stale) {
+			_ = f.writeLocked(make([]byte, station2LEDs*3))
+		}
+	}
+	return nil
 }
 
 func (f *framebufferLED) Off(ctx context.Context) error { return f.Release(ctx) }

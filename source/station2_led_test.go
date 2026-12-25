@@ -108,6 +108,25 @@ func TestStation2ReleaseHandsTheRingBackWithoutBlack(t *testing.T) {
 	}
 }
 
+func TestStation2ReleaseClearsParkedFirmwareFrame(t *testing.T) {
+	fb, path := openTestStation2LED(t, "32", 4)
+	// Simulate a leased hardware animator that was running when Show painted.
+	fb.pid, fb.tid = 123, 456
+	if err := fb.Show(context.Background(), "paused", 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, make([]byte, len(got))) {
+		t.Fatal("release left the stale AirPlay frame when the firmware did not repaint")
+	}
+}
+
 func TestStation2BusyLeaseDoesNotWrite(t *testing.T) {
 	fb, path := openTestStation2LED(t, "32", 4)
 	fb.attach = func() error { return errors.New("ptrace denied") }
