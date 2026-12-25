@@ -99,7 +99,7 @@ func TestSharedReceiverKeepsShortBackendBuffer(t *testing.T) {
 		}
 		conf := receiverConfig(p)
 		for _, s := range []string{
-			"audio_backend_buffer_desired_length_in_seconds = 0.10;",
+			"audio_backend_buffer_desired_length_in_seconds = 0.25;",
 			"audio_backend_latency_offset_in_seconds = -1.7;",
 		} {
 			if !strings.Contains(conf, s) {

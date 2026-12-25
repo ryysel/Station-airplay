@@ -1,0 +1,72 @@
+diff --git a/ap2_event_receiver.c b/ap2_event_receiver.c
+--- a/ap2_event_receiver.c
++++ b/ap2_event_receiver.c
+@@ -32,4 +32,6 @@
+ #include "utilities/structured_buffer.h"
+ 
++#include <sys/time.h>
++
+ #ifdef CONFIG_METADATA
+ #include "metadata/core.h"
+ #endif
+@@ -199,6 +201,14 @@
+-  pthread_mutex_lock(&conn->event_sender_mutex);
+-  pthread_cleanup_push(mutex_unlock, &conn->event_sender_mutex);
+-  conn->event_channel_fd =
+-      eintr_checked_accept(conn->event_socket, (struct sockaddr *)&remote_addr, &addr_size);
+-  pthread_cleanup_pop(1); // unlock the mutex
++  // accept() can wait for the sender indefinitely; do not hold the mutex
++  // that D-Bus handlers need while waiting.
++  int event_channel_fd =
++      eintr_checked_accept(conn->event_socket, (struct sockaddr *)&remote_addr, &addr_size);
++  pthread_mutex_lock(&conn->event_sender_mutex);
++  conn->event_channel_fd = event_channel_fd;
++  pthread_mutex_unlock(&conn->event_sender_mutex);
+   if (conn->event_channel_fd > 0) {
++    struct timeval send_timeout = {.tv_sec = 0, .tv_usec = 500000};
++    struct timeval recv_timeout = {.tv_sec = 0, .tv_usec = 100000};
++    setsockopt(conn->event_channel_fd, SOL_SOCKET, SO_SNDTIMEO, &send_timeout,
++               sizeof(send_timeout));
++    setsockopt(conn->event_channel_fd, SOL_SOCKET, SO_RCVTIMEO, &recv_timeout,
++               sizeof(recv_timeout));
+     debug(2,
+           "Connection %d: ap2_event_receiver accepted a connection on socket %d and moved to a new "
+           "socket %d.", conn->connection_number, conn->event_socket, conn->event_channel_fd);
+diff --git a/dbus/dbus-service.c b/dbus/dbus-service.c
+--- a/dbus/dbus-service.c
++++ b/dbus/dbus-service.c
+@@ -84,16 +84,21 @@
+   gboolean available = FALSE;
+   char client[INET6_ADDRSTRLEN] = "";
+ #ifdef CONFIG_AIRPLAY_2
+-  pthread_rwlock_rdlock(&principal_conn_lock);
+-  pthread_rwlock_rdlock(&station_event_conn_lock);
+-  rtsp_conn_info *control_conn = principal_conn ? principal_conn : station_event_conn;
+-  if (control_conn && control_conn->airplay_type == ap_2) {
+-    pthread_mutex_lock(&control_conn->event_sender_mutex);
+-    available = control_conn->event_channel_fd > 0;
+-    if (available)
+-      snprintf(client, sizeof(client), "%s", control_conn->client_ip_string);
+-    pthread_mutex_unlock(&control_conn->event_sender_mutex);
++  // This runs in the GLib main loop. Wait for no lock here: a stuck audio or
++  // event thread must not make every D-Bus method and property unresponsive.
++  if (pthread_rwlock_tryrdlock(&principal_conn_lock) == 0) {
++    if (pthread_rwlock_tryrdlock(&station_event_conn_lock) == 0) {
++      rtsp_conn_info *control_conn = principal_conn ? principal_conn : station_event_conn;
++      if (control_conn && control_conn->airplay_type == ap_2) {
++        if (pthread_mutex_trylock(&control_conn->event_sender_mutex) == 0) {
++          available = control_conn->event_channel_fd > 0;
++          if (available)
++            snprintf(client, sizeof(client), "%s", control_conn->client_ip_string);
++          pthread_mutex_unlock(&control_conn->event_sender_mutex);
++        }
++      }
++      pthread_rwlock_unlock(&station_event_conn_lock);
++    }
++    pthread_rwlock_unlock(&principal_conn_lock);
+   }
+-  pthread_rwlock_unlock(&station_event_conn_lock);
+-  pthread_rwlock_unlock(&principal_conn_lock);
+ #endif
+   shairport_sync_complete_get_control_status(skeleton, invocation, 1, available, client);
+   return TRUE;
