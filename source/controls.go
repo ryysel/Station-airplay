@@ -604,6 +604,8 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 	// before State so an unresponsive property read cannot outlive the lease.
 	duckErr := c.refreshDucking(ctx, now)
 	defer func() { retErr = errors.Join(retErr, duckErr) }()
+	var stateErr error
+	defer func() { retErr = errors.Join(retErr, stateErr) }()
 	s, err := c.receiver.State(ctx)
 	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
 		fmt.Fprintf(os.Stderr, "volume timing: receiver state=%s success=%t\n", elapsed.Round(time.Millisecond), err == nil)
@@ -618,6 +620,12 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 			// or transport commands from it.
 			s = c.lastState
 			stale = true
+			// Keep driving indication and ducking from the cached state, but
+			// still report repeated failures so the control loop backs off
+			// instead of polling a wedged receiver every tick.
+			if c.stateFailures >= 3 {
+				stateErr = err
+			}
 			aliceButtonDebug("state: cached receiver state age=%s: %v", now.Sub(c.lastStateAt).Round(time.Millisecond), err)
 		case c.stateFailures < 3:
 			// Keep the previous session flags until the failure repeats.
@@ -952,10 +960,15 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		}
 		if !s.Available {
 			// Classic AirPlay (AirPlay 1) has no DACP availability flag, but its
-			// RTSP volume updates still reach AirplayVolume. Let the live sender
-			// volume drive the station instead of waiting for a control channel.
+			// RTSP volume updates still reach AirplayVolume. Remember the first
+			// reported level as the baseline instead of applying it immediately:
+			// a phone with a high saved slider must not jump a quiet station on
+			// attach. Later sender changes still drive the station.
+			c.lastDB = s.DB
+			c.lastNative = native
+			c.pendingNative = -1
 			c.volumeReady = true
-			return c.applySenderVolume(ctx, s, now)
+			return nil
 		}
 		target := percentDB(native)
 		if math.Abs(s.DB-target) > 0.01 {

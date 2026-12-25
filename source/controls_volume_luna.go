@@ -22,10 +22,11 @@ import (
 )
 
 type lunaControlVolume struct {
-	api *yamAPI
+	api          *yamAPI
+	directMaster bool
 }
 
-func newLunaControlVolume(api *yamAPI) (*lunaControlVolume, error) {
+func newLunaControlVolume(api *yamAPI, directMaster bool) (*lunaControlVolume, error) {
 	if api == nil {
 		return nil, errors.New("Luna volume requires the runtime API")
 	}
@@ -38,7 +39,7 @@ func newLunaControlVolume(api *yamAPI) (*lunaControlVolume, error) {
 	server := *api
 	server.base = root
 	server.client = &client
-	return &lunaControlVolume{api: &server}, nil
+	return &lunaControlVolume{api: &server, directMaster: directMaster}, nil
 }
 
 func (v *lunaControlVolume) Backend() string { return "Luna /api/volume" }
@@ -81,13 +82,16 @@ func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, er
 		return 0, errors.New("volume must be 0..100")
 	}
 	// Luna's HTTP setter waits for the vendor volume service (~1.5 s on
-	// Station 2). Write the ALSA Master control directly first and keep the
-	// HTTP path as a fallback for models where that control is different or
-	// readback does not match.
-	if err := exec.CommandContext(ctx, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run(); err == nil {
-		if actual, readErr := v.GetVolume(ctx); readErr == nil {
-			if diff := actual - float64(pct); diff <= 5 && diff >= -5 {
-				return actual, nil
+	// Station 2). Only that verified model writes ALSA Master directly first;
+	// other models keep Luna as the only writer, since a direct mixer write may
+	// not update Luna's logical level there. The HTTP path remains a fallback
+	// and the final readback guard stays unchanged.
+	if v.directMaster {
+		if err := exec.CommandContext(ctx, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run(); err == nil {
+			if actual, readErr := v.GetVolume(ctx); readErr == nil {
+				if diff := actual - float64(pct); diff <= 5 && diff >= -5 {
+					return actual, nil
+				}
 			}
 		}
 	}

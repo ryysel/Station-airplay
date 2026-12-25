@@ -439,7 +439,7 @@ func controlsVolume(ctx context.Context, api *yamAPI, d yamDevice, cfg controlsC
 		// Luna is the only station-volume owner on this path. Its backend
 		// handles hardware differences; a failed HTTP request must not trigger
 		// a second, independent mixer write from the AirPlay plugin.
-		v, err := newLunaControlVolume(api)
+		v, err := newLunaControlVolume(api, d.Model == "yandexstation_2")
 		if err != nil {
 			return nil, err
 		}

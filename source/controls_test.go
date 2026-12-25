@@ -367,6 +367,28 @@ func TestControlStateCacheAndFailureBudget(t *testing.T) {
 	}
 }
 
+func TestControlCacheStillBacksOffAfterRepeatedFailures(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	if err := c.tick(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	r.fail = true
+	for i := 1; i <= 3; i++ {
+		err := c.tick(ctx, now.Add(time.Duration(i)*250*time.Millisecond))
+		if i < 3 && err != nil {
+			t.Fatalf("failure %d reported too early: %v", i, err)
+		}
+		if i == 3 && err == nil {
+			t.Fatal("third failure within cache window was hidden from backoff")
+		}
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("cached state was not preserved while backing off")
+	}
+}
+
 func TestControlDuckRenewsBeforeStateFailure(t *testing.T) {
 	c, r, _ := testControls()
 	ctx := context.Background()
@@ -407,8 +429,18 @@ func TestClassicAirPlaySenderVolumeDrivesStation(t *testing.T) {
 	if err := c.tick(context.Background(), now); err != nil {
 		t.Fatal(err)
 	}
-	if len(s.sets) == 0 || s.sets[0] != 60 {
-		t.Fatalf("classic sender volume did not drive station: %v", s.sets)
+	if len(s.sets) != 0 {
+		t.Fatalf("classic attach applied a remembered sender level: %v", s.sets)
+	}
+	if !c.volumeReady || c.lastNative != 30 {
+		t.Fatalf("classic attach did not keep the station level: ready=%v native=%d", c.volumeReady, c.lastNative)
+	}
+	r.s.DB = percentDB(72)
+	if err := c.tick(context.Background(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sets) != 1 || s.sets[0] != 72 {
+		t.Fatalf("classic sender volume change did not drive station: %v", s.sets)
 	}
 	if len(r.volumes) != 0 {
 		t.Fatalf("classic sender must not receive AP2 remote volume: %v", r.volumes)
