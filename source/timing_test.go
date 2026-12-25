@@ -44,7 +44,7 @@ func TestTimingModesAcrossProfiles(t *testing.T) {
 				if !strings.Contains(conf, key+tc.offset+";") || strings.Count(conf, key) != 1 {
 					t.Fatalf("%s/%s: incorrect offset: %s", model, tc.mode, conf)
 				}
-				if !strings.Contains(conf, "audio_backend_buffer_desired_length_in_seconds = 0.25;") {
+				if !strings.Contains(conf, "audio_backend_buffer_desired_length_in_seconds = 0.10;") {
 					t.Fatal("timing mode changed backend buffering")
 				}
 			}

@@ -87,13 +87,15 @@ func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, er
 	// not update Luna's logical level there. The HTTP path remains a fallback
 	// and the final readback guard stays unchanged.
 	if v.directMaster {
-		if err := exec.CommandContext(ctx, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run(); err == nil {
-			if actual, readErr := v.GetVolume(ctx); readErr == nil {
-				if diff := actual - float64(pct); diff <= 5 && diff >= -5 {
-					return actual, nil
-				}
+		fast, cancel := context.WithTimeout(ctx, receiverCallTimeout)
+		err := exec.CommandContext(fast, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run()
+		if err == nil {
+			if actual, readErr := v.GetVolume(fast); readErr == nil && volumeMatches(actual, pct) {
+				cancel()
+				return actual, nil
 			}
 		}
+		cancel()
 	}
 	var applied lunaVolumeState
 	if err := v.api.requestContext(ctx, "POST", "/api/volume/set", map[string]int{"percent": pct}, &applied); err != nil {
@@ -106,8 +108,17 @@ func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, er
 	// Preserve the existing readback guard. A coarse hardware grid must be
 	// described and tested explicitly, not accepted by widening the tolerance
 	// for every station: that could hide an ignored write.
-	if diff := actual - float64(pct); diff > 5 || diff < -5 {
+	if !volumeMatches(actual, pct) {
 		return 0, errors.New("Luna volume readback did not match")
 	}
 	return actual, nil
+}
+
+// Never report a non-zero readback as a successful mute.
+func volumeMatches(actual float64, target int) bool {
+	if target == 0 {
+		return actual == 0
+	}
+	diff := actual - float64(target)
+	return diff >= -5 && diff <= 5
 }

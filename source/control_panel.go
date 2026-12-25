@@ -119,10 +119,11 @@ func startControlPanel(ctx context.Context, c *sharedController, path, socket st
 			}
 		}
 		// Colours, brightness, points, the black point and the equalizer layout
-		// are read every frame. The audio equalizer and the timing mode change
-		// the receiver command line, so those still need a restart.
+		// are read every frame. PCM routing, timing and the audio equalizer
+		// are configured when the receiver starts.
 		restart := before == nil || next == nil ||
 			before.TimingMode != next.TimingMode ||
+			c.cfg.useSpectrum() != next.useSpectrum() ||
 			!reflect.DeepEqual(before.Equalizer, next.Equalizer)
 		result := map[string]any{"saved": true, "restart_required": restart}
 		if versioned {

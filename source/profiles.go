@@ -386,7 +386,7 @@ func receiverConfig(p stationProfile) string {
  drift_tolerance_in_seconds = 0.002;
  // Stay well inside AirPlay's own buffering: the stock 0.2 s backend buffer
  // adds avoidable start-up and resume delay in front of the shared mixer.
- audio_backend_buffer_desired_length_in_seconds = 0.25;
+ audio_backend_buffer_desired_length_in_seconds = 0.10;
  // Synchronized mode preserves negotiated AirPlay presentation time.
  // fast_audio explicitly trades video/multiroom synchronization for a
  // shorter apparent delay; backend buffering is independent of this mode.

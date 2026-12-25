@@ -87,6 +87,14 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 		statusErr := o.CallWithContext(call, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
 		done()
 		if statusErr != nil {
+			var remote dbus.Error
+			if errors.As(statusErr, &remote) && remote.Name == receiverBusName+".Busy" {
+				return receiverState{}, statusErr
+			}
+			if ctx.Err() != nil {
+				return receiverState{}, ctx.Err()
+			}
+			version, modern, client = 0, false, ""
 			r.statusFailures++
 			r.statusRetryAt = time.Now().Add(receiverCallTimeout * time.Duration(1<<min(r.statusFailures, 6)))
 		} else {
@@ -94,22 +102,24 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 			r.statusRetryAt = time.Time{}
 		}
 	}
-	if err == nil && version == 1 && client != "" {
-		if modern {
-			s.Connected = true
-			s.Client = client
-			s.Available = true
-		} else {
-			// AirPlay 1 has no modern event channel, but its RTSP volume
-			// updates still update the RemoteControl AirplayVolume property.
-			s.Classic = true
-			if s.Client == "" {
-				s.Client = client
-			}
-		}
-	}
-	return s, nil
+	return withControlStatus(s, version, modern, client), nil
 }
+
+func withControlStatus(s receiverState, version uint32, modern bool, client string) receiverState {
+	if version != 1 || client == "" {
+		return s
+	}
+	if modern {
+		s.Connected, s.Available = true, true
+	} else {
+		// The DACP property may still refer to the previous sender.
+		s.Classic = true
+		s.Available = s.Available && s.Client == client
+	}
+	s.Client = client
+	return s
+}
+
 func (r *dbusReceiver) Command(ctx context.Context, command string) error {
 	switch command {
 	case "Pause", "Play", "Next", "Previous":
@@ -230,7 +240,7 @@ func serveControlsUI(ctx context.Context, bus string, api *yamAPI, d yamDevice, 
 		}
 	}
 	c := &sharedController{cfg: cfg, receiver: r, station: station, ledCount: ledCount, rendererUpdate: observer, spectrum: spectrum}
-	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock"}
+	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock", externalDisplay: d.Model == "yandexstation_2" && !cfg.LEDs}
 	defer c.playbackLock.release()
 	c.device = d
 	c.preview = &ledPreview{}
@@ -366,7 +376,8 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			report(c.button(step, time.Now()))
 			done()
-		case now := <-next.C:
+		case <-next.C:
+			now := time.Now()
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			err := c.tick(step, now)
 			report(err)
@@ -376,16 +387,23 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			} else {
 				failures = 0
 			}
-			delay := interval
-			if backoff := controlsBackoff(failures); backoff > delay {
-				delay = backoff
-			}
-			next.Reset(delay)
+			next.Reset(c.nextTickDelay(interval, failures, now, time.Now()))
 		}
 		if c.rendererUpdate != nil {
 			c.rendererUpdate(c.rendererState(time.Now()))
 		}
 	}
+}
+
+// Do not add a full retry delay to the time already spent on D-Bus.
+// While ducking, reserve room for the next Gain call and wake on expiry.
+func (c *sharedController) nextTickDelay(interval time.Duration, failures int, started, now time.Time) time.Duration {
+	delay := max(interval, controlsBackoff(failures))
+	if c.cfg.Ducking && !c.duckUntil.IsZero() {
+		deadline := min(c.duckUntil.Sub(now), 2*time.Second-now.Sub(started))
+		delay = min(delay, max(50*time.Millisecond, deadline))
+	}
+	return delay
 }
 
 // controlsBackoff spaces retries after a failed control tick: one lost reply
@@ -622,6 +640,14 @@ func configureSpectrum(d yamDevice, cfg controlsConfig, tap *spectrumTap) error 
 	}
 	configureSolidFloor(d, tap)
 	tap.mu.Lock()
+	if cfg.SpectrumMode == "lava" {
+		if tap.lava == nil {
+			tap.lava = &lavaAnimator{}
+		}
+		tap.lavaPanel = d.Model == "yandexstation_2"
+	} else {
+		tap.lava = nil
+	}
 	tap.eqMode = cfg.SpectrumMode == "eq"
 	tap.eqIntensity = eqIntensity
 	tap.ledLevel.Store(uint32(spectrumLEDLevel(cfg)))

@@ -90,6 +90,25 @@ func TestControlPanelUnixRoutes(t *testing.T) {
 	if err != nil || current.TimingMode != timingFastAudio {
 		t.Fatal(current, err)
 	}
+	// A second save before restarting still needs the PCM tee. Going back
+	// to the original audio path clears that requirement.
+	for _, mode := range []string{"lava", "eq", "palette"} {
+		payload := `{"timing_mode":"fast_audio","leds":true,"spectrum":false,"spectrum_mode":"` + mode + `"}`
+		req, _ := http.NewRequest("PUT", "http://localhost/settings", strings.NewReader(payload))
+		res, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved struct {
+			Saved   bool
+			Restart bool `json:"restart_required"`
+		}
+		err = json.NewDecoder(res.Body).Decode(&saved)
+		res.Body.Close()
+		if err != nil || !saved.Saved || saved.Restart != (mode != "palette") {
+			t.Fatal(mode, saved, err)
+		}
+	}
 	request, _ := http.NewRequest("POST", "http://localhost/preview", strings.NewReader(`{"colors":["#123456","#123456","#123456"]}`))
 	response, err = client.Do(request)
 	if err != nil {

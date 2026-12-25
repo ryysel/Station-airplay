@@ -37,7 +37,7 @@ type controlsConfig struct {
 	SpectrumGainG      float64         `json:"spectrum_gain_g,omitempty"`
 	SpectrumGainB      float64         `json:"spectrum_gain_b,omitempty"`
 	SpectrumPoints     *spectrumPoints `json:"spectrum_points,omitempty"`
-	// SpectrumMode selects the LED visualisation. Empty or "palette" is the
+	// "lava" animates coloured spots. Empty or "palette" is the
 	// cover-following spectrum; "eq" paints the three audio bands as an
 	// equalizer across the ring (bass, middle, treble).
 	SpectrumMode        string       `json:"spectrum_mode,omitempty"`
@@ -66,9 +66,9 @@ func (c *controlsConfig) useSpectrum() bool {
 	if c == nil || !c.LEDs {
 		return false
 	}
-	// The band equalizer is drawn by the spectrum renderer, so choosing it
+	// Both effects use the spectrum renderer, so selecting either one
 	// turns the animated path on regardless of the old "Спектр PCM" checkbox.
-	return c.SpectrumMode == "eq" || c.Spectrum == nil || *c.Spectrum
+	return c.SpectrumMode == "lava" || c.SpectrumMode == "eq" || c.Spectrum == nil || *c.Spectrum
 }
 
 // volumeBackend values. An empty value means "luna when the runtime API is
@@ -329,6 +329,10 @@ type sharedController struct {
 
 func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.Time) error {
 	if e.Phase != "idle" {
+		// Stop the 20 Hz writer before releasing the framebuffer. Otherwise
+		// it can immediately take the ring back during a slow control tick.
+		c.ledPlay.Store(false)
+		c.ledSolid.Store(false)
 		c.preview.gate(now, false, "Alice active")
 	}
 	// Enum names come from the public Quasar AliceState schema. A lost IPC
@@ -353,7 +357,7 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 		c.ledOwned = false
 		c.ledState = ""
 		c.ledSuspended = true
-		c.releaseRing(ctx)
+		c.yieldRing(ctx)
 		return nil
 	}
 	if !c.active {
@@ -362,7 +366,7 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	c.ledSuspended = true
 	c.ledOwned = false // do NOT send Off over Alice's freshly acquired indication.
 	c.ledState = ""
-	c.releaseRing(ctx)
+	c.yieldRing(ctx)
 	if c.cfg.Ducking {
 		c.duckUntil = now.Add(4 * time.Second)
 		if err := c.receiver.Gain(ctx, 20, 4500); err != nil {
@@ -631,14 +635,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 			// Keep the previous session flags until the failure repeats.
 			return err
 		default:
-			c.playbackLock.release()
-			c.preview.gate(now, false, "receiver unavailable")
-			c.buttonSession.Store(false)
-			c.audioActive = false
-			c.volumeReady = false
-			c.ledOwned = false
-			c.ledState = ""
-			c.ledSuspended = true
+			c.receiverLost(ctx, now)
 			return err
 		}
 	} else {
@@ -756,7 +753,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		// The bounded window is the freshness proof. Alice's own player can
 		// start several seconds after the utterance, so a stale speech event
 		// must not hide it: aliceIdle already excludes listening/speaking.
-		case c.aliceIdle && !now.Before(c.nativeNextAt):
+		case !stale && c.aliceIdle && !now.Before(c.nativeNextAt):
 			c.nativeNextAt = now.Add(time.Second)
 			if nativeErr = c.native.Pause(ctx); nativeErr != nil {
 				aliceButtonDebug("native: voice handover pause failed: %v", nativeErr)
@@ -816,7 +813,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 			}
 		}
 		if state == "playing" && c.cfg.useSpectrum() && c.spectrum != nil && !c.ledFailed.Load() && c.spectrum.playing(now) {
-			// The dedicated animator paints at 10 Hz. The tick only publishes
+			// The dedicated animator paints at 20 Hz. The tick only publishes
 			// the gate and keeps the same ownership bookkeeping.
 			c.ledPlay.Store(true)
 			c.ledSolid.Store(false)
@@ -871,6 +868,30 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		}
 	}
 	return errors.Join(playbackErr, nativeErr, volumeErr)
+}
+
+// A cached playing session can own both a kernel lock and a framebuffer
+// lease. Dropping the bookkeeping alone would leave the LED animator paused.
+func (c *sharedController) receiverLost(ctx context.Context, now time.Time) {
+	c.playbackLock.release()
+	c.preview.gate(now, false, "receiver unavailable")
+	c.buttonSession.Store(false)
+	c.haveState, c.active, c.audioActive = false, false, false
+	c.client, c.lastState = "", receiverState{}
+	c.volumeReady, c.remotePending, c.nativeObserved = false, false, false
+	c.pendingNative = -1
+	c.pausedUntil = time.Time{}
+	c.playbackPausedNative, c.playbackRetryAt = false, time.Time{}
+	c.releaseNative()
+	c.duckUntil = time.Time{} // the receiver expires the last gain lease itself
+	c.ledMu.Lock()
+	defer c.ledMu.Unlock()
+	if _, leased := c.station.(ringReleaser); leased {
+		c.releaseRing(ctx)
+	} else if c.ledOwned && c.aliceIdle {
+		_ = c.writeLEDOff(ctx)
+	}
+	c.ledOwned, c.ledState, c.ledSuspended = false, "", true
 }
 
 // refreshDucking renews or releases the stream-gain lease with its own short
@@ -987,6 +1008,10 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		c.pendingNative = -1
 		c.volumeReady = true
 	} else if math.Abs(s.DB-c.lastDB) > 0.01 {
+		// A status timeout can leave only retained D-Bus metadata.
+		if s.Client == "" || (!s.Classic && !s.Available) {
+			return nil
+		}
 		return c.applySenderVolume(ctx, s, now)
 	} else if native != c.lastNative && !now.Before(c.duckUntil) {
 		// Two stable observations suppress native transition/quantisation noise.
@@ -1072,6 +1097,14 @@ func (c *sharedController) close(ctx context.Context) {
 	}
 	c.releaseRing(ctx)
 	c.releaseNative()
+}
+
+// The animator checks its gates again under ledMu. Wait for any last
+// in-flight write before letting the firmware paint its speech overlay.
+func (c *sharedController) yieldRing(ctx context.Context) {
+	c.ledMu.Lock()
+	defer c.ledMu.Unlock()
+	c.releaseRing(ctx)
 }
 
 // releaseRing hands a leased framebuffer ring back to the station. It is a
