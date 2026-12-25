@@ -401,7 +401,9 @@ func controlsBackoff(failures int) time.Duration {
 	case failures == 3:
 		return 2 * time.Second
 	default:
-		return 5 * time.Second
+		// Stay below the 4.5 s ducking lease so a delayed renewal cannot
+		// let the lease expire while the control loop is backing off.
+		return 4 * time.Second
 	}
 }
 

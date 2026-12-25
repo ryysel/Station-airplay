@@ -409,7 +409,7 @@ func TestControlDuckRenewsBeforeStateFailure(t *testing.T) {
 func TestControlsBackoff(t *testing.T) {
 	for failures, want := range map[int]time.Duration{
 		0: 0, 1: 500 * time.Millisecond, 2: time.Second,
-		3: 2 * time.Second, 4: 5 * time.Second, 10: 5 * time.Second,
+		3: 2 * time.Second, 4: 4 * time.Second, 10: 4 * time.Second,
 	} {
 		if got := controlsBackoff(failures); got != want {
 			t.Fatalf("%d: %s, want %s", failures, got, want)
