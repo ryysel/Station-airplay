@@ -339,6 +339,12 @@ func (t *spectrumTap) colorize(in []string) []string {
 	return in
 }
 
+func (t *spectrumTap) lavaActive() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lava != nil
+}
+
 func (t *spectrumTap) playing(now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()

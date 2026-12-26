@@ -121,7 +121,9 @@ func runSpectrumLEDs(ctx context.Context, c *sharedController, tap *spectrumTap,
 				c.ledMu.Unlock()
 				continue
 			}
-			if len(shown) != len(colors) {
+			if len(shown) != len(colors) || tap.lavaActive() {
+				// Lava already smooths its motion; blending its frames again
+				// adds visible lag. Other modes keep the easing filter.
 				shown = append([]string(nil), colors...)
 			} else {
 				shown = blendFrames(shown, colors, .45)

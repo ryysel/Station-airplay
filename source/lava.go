@@ -4,6 +4,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
 	"time"
 )
@@ -15,6 +16,19 @@ type lavaAnimator struct {
 	bands, peaks              [8]float64
 	energy, drum, t, colorPos float64
 	last                      time.Time
+	offset, speed, phase      [8]float64
+}
+
+func (v *lavaAnimator) initMotion() {
+	if v.speed[0] != 0 {
+		return
+	}
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	for i := range v.offset {
+		v.offset[i] = rng.Float64()
+		v.speed[i] = 0.65 + rng.Float64()*0.7
+		v.phase[i] = rng.Float64() * 2 * math.Pi
+	}
 }
 
 var lavaPalette = [][3]float64{
@@ -54,6 +68,7 @@ func (v *lavaAnimator) frame(now time.Time, bands [8]float64, count int, panel b
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.initMotion()
 	out := make([]string, count)
 	dt := now.Sub(v.last).Seconds()
 	if dt <= 0 || dt > 0.5 {
@@ -124,8 +139,8 @@ func (v *lavaAnimator) frame(now time.Time, bands [8]float64, count int, panel b
 			if j == 0 {
 				radius += 0.035 * amp
 			}
-			angX := v.t*(0.13+0.017*float64(j)) + float64(j)*2.4
-			angY := v.t*(0.16-0.013*float64(j)) + float64(j)*1.7
+			angX := v.t*0.17*v.speed[j%8] + v.phase[j%8]
+			angY := v.t*0.13*v.speed[(j+3)%8] + v.phase[(j+5)%8]
 			cx := 0.50 + 0.34*math.Sin(angX)
 			cy := 0.50 + 0.34*math.Cos(angY)
 			col := lavaColor(lavaPalette, v.colorPos+float64(j)*0.29+float64(grp)*0.11)
@@ -156,8 +171,8 @@ func (v *lavaAnimator) frame(now time.Time, bands [8]float64, count int, panel b
 				amp = 0.08 + 0.92*math.Min(1, v.drum)
 			}
 			sigma := 0.055 + 0.045*amp
-			center := math.Mod(float64(j)/spots+v.t*(0.04+0.009*float64(j)), 1.0)
-			center += 0.05 * math.Sin(v.t*0.25+float64(j))
+			center := math.Mod(v.offset[j%8]+v.t*0.055*v.speed[j%8], 1.0)
+			center += 0.05 * math.Sin(v.t*0.25+v.phase[j%8])
 			center = math.Mod(center+1, 1)
 			col := lavaColor(lavaPalette, v.colorPos+float64(j)*0.29+float64(grp)*0.11)
 			for _, cpos := range []float64{center, center + 1, center - 1} {
