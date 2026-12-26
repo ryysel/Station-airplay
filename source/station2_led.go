@@ -470,15 +470,36 @@ func watchStation2Preview(ctx context.Context, fb *framebufferLED, path string) 
 	}
 }
 
-// Release detaches the LED thread; the station immediately repaints its own
-// indication. It is deliberately not a black frame.
-func (f *framebufferLED) Release(_ context.Context) error {
+// Release checks for a parked last frame at the end of playback.
+func (f *framebufferLED) Release(_ context.Context) error { return f.release(true) }
+
+func (f *framebufferLED) release(clearStale bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.preview {
 		return nil
 	}
-	return f.detachAnimator()
+	if !clearStale || f.tid == 0 {
+		return f.detachAnimator()
+	}
+	stale := append([]byte(nil), f.lastFrame...)
+	if err := f.detachAnimator(); err != nil {
+		return err
+	}
+	// Normally maind repaints its own frame as soon as led-animator resumes.
+	// On Station 2 its idle state may stay parked in futex_wait instead, leaving
+	// the last AirPlay frame (for example blue lava) on the panel. Check for a
+	// firmware repaint briefly and only clear the stale frame if none arrived.
+	if len(stale) > 0 && f.file != nil {
+		time.Sleep(120 * time.Millisecond)
+		current := make([]byte, len(stale))
+		if n, err := f.file.ReadAt(current, 0); err == nil && n == len(current) && bytes.Equal(current, stale) {
+			err := f.writeLocked(make([]byte, station2LEDs*3))
+			f.lastFrame = nil // Firmware owns the panel again.
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *framebufferLED) Off(ctx context.Context) error { return f.Release(ctx) }
@@ -520,3 +541,7 @@ func (s framebufferStation) Colors(ctx context.Context, colors []string) error {
 func (s framebufferStation) Off(ctx context.Context) error { return s.fb.Release(ctx) }
 
 func (s framebufferStation) Release(ctx context.Context) error { return s.fb.Release(ctx) }
+
+// Alice owns the next frame. Detach immediately, without delaying ducking
+// or writing over the speech overlay while a command is waiting.
+func (s framebufferStation) ReleaseForSpeech() error { return s.fb.release(false) }

@@ -129,14 +129,18 @@ scripts/build-airplay2.sh arm64
 Внутри подготовленного контейнера, из `/repo`:
 
 ```sh
-scripts/prepare-build.sh
-scripts/prepare-armhf-deps.sh
-scripts/build-controls-runtime.sh armhf
+sh scripts/prepare-build.sh
+sh scripts/prepare-armhf-deps.sh
+bash scripts/build-controls-runtime.sh armhf
 ```
 
 Первые две команды требуют доступа к пакетным репозиториям: они ставят cross-toolchain и извлекают закреплённые libgcrypt/libgpg-error. Третья использует локальные исходные архивы и применяет патчи из `support/`: модель объявления, Mbed TLS, команды D-Bus, обнаружение DACP по IPv4 и обратный канал AirPlay 2 до начала музыки.
 
-Результат — `/work/armhf/shairport-sync`, рядом находятся логи сборки и отчёты `elf-dynamic.txt` / `elf-versions.txt`. Входы записаны в [controls-runtime-build.json](../third_party/controls-runtime-build.json). Перед заменой `bin/shairport-sync-ap2` проверьте разрешение всех динамических библиотек именно пакетным загрузчиком.
+Результат — `/work/armhf/shairport-sync`, рядом находятся логи сборки и отчёты `elf-dynamic.txt` / `elf-versions.txt`. Версии, ссылки на исходники Debian и контрольные суммы этой сборки: [controls-armhf.json](../third_party/controls-armhf.json). Перед заменой `bin/shairport-sync-ap2` проверьте разрешение всех динамических библиотек именно пакетным загрузчиком.
+
+После `preplay-event-channel.patch` применяется `dbus-main-loop.patch`. При смене патчей начинайте с пустого `/work/armhf` и подготовьте зависимости заново. Для перелинковки с изменённой библиотекой установите её ARMhf dev-пакет в сборочном контейнере либо замените его в `deps` (для libgcrypt и libgpg-error), затем заново вызовите `bash scripts/build-controls-runtime.sh armhf`. Исходники Shairport Sync 5.6.3, FFmpeg и Mbed TLS находятся в `third_party/`; флаги, выбор библиотек и компиляция заглушки libmount заданы в самом скрипте.
+
+В тестовой сборке для Станции 2 используется ARMhf: скопируйте `/work/armhf/shairport-sync` в `bin/shairport-sync-ap2` до упаковки. Для `pickle` сохраните `bin/shairport-sync-ap2-aarch64` 5.6.2 OpenSSL: сборка с D-Bus требует дополнительных библиотек. Для проверки меню используйте `python3 panel/make-page.py` и `scripts/package_yampkg.py` с базовым пакетом 2.1.22, содержащим панель. В legacy `.yap` панель не входит.
 
 Опубликованный рецепт ранее выполнялся с кешированным сборочным образом. Пересборка из чистого образа, полное закрепление исходников зависимостей и комплект материалов для перелинковки остаются отдельными проверками публикации. AArch64 shared-управление не квалифицировано.
 

@@ -223,8 +223,11 @@ func TestAirPlayTakeoverRetriesOnlyWhilePlaying(t *testing.T) {
 		t.Fatal("did not retry during the stream", err)
 	}
 	r.fail = true
-	if err := c.tick(ctx, now.Add(5*time.Second)); err == nil {
-		t.Fatal("missing receiver error")
+	if err := c.tick(ctx, now.Add(5*time.Second)); err != nil {
+		t.Fatal("one receiver error should be served from the cache", err)
+	}
+	if p.pauseCount() != 2 {
+		t.Fatal("stale receiver state repeated a successful pause")
 	}
 	r.fail = false
 	if err := c.tick(ctx, now.Add(6*time.Second)); err != nil || p.pauseCount() != 2 {

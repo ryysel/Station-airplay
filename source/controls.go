@@ -37,7 +37,7 @@ type controlsConfig struct {
 	SpectrumGainG      float64         `json:"spectrum_gain_g,omitempty"`
 	SpectrumGainB      float64         `json:"spectrum_gain_b,omitempty"`
 	SpectrumPoints     *spectrumPoints `json:"spectrum_points,omitempty"`
-	// SpectrumMode selects the LED visualisation. Empty or "palette" is the
+	// "lava" animates coloured spots. Empty or "palette" is the
 	// cover-following spectrum; "eq" paints the three audio bands as an
 	// equalizer across the ring (bass, middle, treble).
 	SpectrumMode        string       `json:"spectrum_mode,omitempty"`
@@ -66,9 +66,9 @@ func (c *controlsConfig) useSpectrum() bool {
 	if c == nil || !c.LEDs {
 		return false
 	}
-	// The band equalizer is drawn by the spectrum renderer, so choosing it
+	// Both effects use the spectrum renderer, so selecting either one
 	// turns the animated path on regardless of the old "Спектр PCM" checkbox.
-	return c.SpectrumMode == "eq" || c.Spectrum == nil || *c.Spectrum
+	return c.SpectrumMode == "lava" || c.SpectrumMode == "eq" || c.Spectrum == nil || *c.Spectrum
 }
 
 // volumeBackend values. An empty value means "luna when the runtime API is
@@ -155,6 +155,7 @@ func loadControlsOptional(path string) (*controlsConfig, error) {
 
 type receiverState struct {
 	Active, Available bool
+	Classic           bool // Classic AirPlay ("AirPlay 1") principal connection
 	Connected         bool // receiver-confirmed live AirPlay 2 event channel
 	Client            string
 	PlayerState       string
@@ -282,6 +283,10 @@ type sharedController struct {
 	active                      bool
 	audioActive                 bool
 	client                      string
+	lastState                   receiverState
+	lastStateAt                 time.Time
+	haveState                   bool
+	stateFailures               int
 	pausedUntil                 time.Time
 	duckUntil                   time.Time
 	ledOwned, ledSuspended      bool
@@ -324,6 +329,10 @@ type sharedController struct {
 
 func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.Time) error {
 	if e.Phase != "idle" {
+		// Stop the 20 Hz writer before releasing the framebuffer. Otherwise
+		// it can immediately take the ring back during a slow control tick.
+		c.ledPlay.Store(false)
+		c.ledSolid.Store(false)
 		c.preview.gate(now, false, "Alice active")
 	}
 	// Enum names come from the public Quasar AliceState schema. A lost IPC
@@ -348,7 +357,7 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 		c.ledOwned = false
 		c.ledState = ""
 		c.ledSuspended = true
-		c.releaseRing(ctx)
+		c.yieldRing(ctx)
 		return nil
 	}
 	if !c.active {
@@ -357,13 +366,19 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	c.ledSuspended = true
 	c.ledOwned = false // do NOT send Off over Alice's freshly acquired indication.
 	c.ledState = ""
-	c.releaseRing(ctx)
+	c.yieldRing(ctx)
+	var gainErr error
 	if c.cfg.Ducking {
 		c.duckUntil = now.Add(4 * time.Second)
-		if err := c.receiver.Gain(ctx, 20, 4500); err != nil {
-			return err
-		}
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		gainErr = c.receiver.Gain(call, 20, 4500)
+		done()
 	}
+	// Transport still has its own live sender and Luna checks if ducking fails.
+	return errors.Join(gainErr, c.speechTransport(ctx, e, now))
+}
+
+func (c *sharedController) speechTransport(ctx context.Context, e speechEvent, now time.Time) error {
 	if e.InitialSnapshot && e.RequestID != "" {
 		if c.seen == nil {
 			c.seen = make(map[string]time.Time)
@@ -371,11 +386,16 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 		c.seen[e.RequestID] = now
 		return nil
 	}
-	if !c.cfg.Voice || !e.Final || e.RequestID == "" {
+	if !c.cfg.Voice || !e.Final || e.InitialSnapshot {
 		return nil
 	}
 	command := controlPhrase(e.Transcript)
 	if command == "" {
+		aliceButtonDebug("speech: route=unmatched")
+		return nil
+	}
+	if e.RequestID == "" {
+		aliceButtonDebug("speech: route=no-request command=%s", command)
 		return nil
 	}
 	if c.seen == nil {
@@ -392,23 +412,33 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	if len(c.seen) >= 128 {
 		return errors.New("speech deduplication capacity exceeded")
 	}
-	s, err := c.receiver.State(ctx)
+	// A repeated final must not migrate to the next sender, including
+	// when the first event arrived in the middle of a handover.
+	c.seen[e.RequestID] = now
+	// Classic may stop sending audio just before its Pause final. A
+	// matching, available remote can still confirm that pause. Other
+	// commands require playback or an existing resume window.
+	allowPaused := now.Before(c.pausedUntil) || (command == "Pause" && c.audioActive)
+	route, err := c.voiceSender(ctx, allowPaused)
 	if err != nil {
+		aliceButtonDebug("speech: route=%s command=%s", route, command)
 		return err
 	}
-	if !s.Available || s.Client == "" || s.Client != c.client {
-		return errors.New("sender remote is unavailable or changed")
-	}
-	c.seen[e.RequestID] = now // don't replay an ambiguous/timed-out remote command.
 	if err = c.station.ClaimSpeech(ctx, e.RequestID); err != nil {
-		aliceButtonDebug("speech: claim failed: %v", err)
+		aliceButtonDebug("speech: route=%s command=%s claim=failed", route, command)
+		return errors.New("speech claim failed")
+	}
+	// CANCEL_DIALOG can take hundreds of milliseconds. A new sender may
+	// have taken over, even on the same IP with a different transport.
+	if current, err := c.voiceSender(ctx, allowPaused); err != nil || current != route {
+		aliceButtonDebug("speech: route=%s command=%s claim=ok recheck=%s", route, command, current)
+		return errors.New("sender changed or unavailable after speech claim")
+	}
+	if err = c.voiceCommand(ctx, command, route); err != nil {
+		aliceButtonDebug("speech: route=%s command=%s claim=ok dbus=failed", route, command)
 		return err
 	}
-	if err = c.voiceCommand(ctx, command); err != nil {
-		aliceButtonDebug("speech: command=%s failed: %v", command, err)
-		return err
-	}
-	aliceButtonDebug("speech: command=%s sent", command)
+	aliceButtonDebug("speech: route=%s command=%s claim=ok dbus=ok", route, command)
 	if command == "Pause" {
 		c.pausedUntil = now.Add(30 * time.Minute)
 	} else {
@@ -435,10 +465,34 @@ func (c *sharedController) speech(ctx context.Context, e speechEvent, now time.T
 	return nil
 }
 
+// Only query live state for voice transport. Retained DACP properties alone
+// do not identify a live session after a disconnect.
+func (c *sharedController) voiceSender(ctx context.Context, allowPaused bool) (string, error) {
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	s, err := c.receiver.State(call)
+	if err != nil {
+		return "state-error", err
+	}
+	if s.Client == "" || s.Client != c.client {
+		return "sender-changed", errors.New("sender changed")
+	}
+	if !s.Available {
+		return "no-remote", errors.New("sender remote is unavailable")
+	}
+	if s.Connected {
+		return "ap2", nil
+	}
+	if !s.Active && !allowPaused {
+		return "inactive", errors.New("sender is no longer active")
+	}
+	return "dacp", nil
+}
+
 // Previous normally restarts the current song on the sender. A second press
 // shortly afterwards selects the preceding item. Restart deliberately sends
 // only one press; neither operation enables repeat mode.
-func (c *sharedController) voiceCommand(ctx context.Context, command string) error {
+func (c *sharedController) voiceCommand(ctx context.Context, command, route string) error {
 	if command == "Restart" {
 		return c.receiver.Command(ctx, "Previous")
 	}
@@ -456,11 +510,7 @@ func (c *sharedController) voiceCommand(ctx context.Context, command string) err
 	case <-timer.C:
 	}
 	// Never deliver the second press to a new or disconnected sender.
-	s, err := c.receiver.State(ctx)
-	if err != nil {
-		return err
-	}
-	if !s.Available || s.Client == "" || s.Client != c.client {
+	if current, err := c.voiceSender(ctx, time.Now().Before(c.pausedUntil)); err != nil || current != route {
 		return errors.New("sender changed during previous-track command")
 	}
 	return c.receiver.Command(ctx, "Previous")
@@ -591,28 +641,55 @@ func (c *sharedController) stopButtonSuppression() {
 	}
 }
 
-func (c *sharedController) tick(ctx context.Context, now time.Time) error {
+func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr error) {
 	c.ledPlay.Store(false)
 	started := time.Now()
 	c.ledSolid.Store(false)
+	// Ducking is a stream-gain lease, not station state. Renew or release it
+	// before State so an unresponsive property read cannot outlive the lease.
+	duckErr := c.refreshDucking(ctx, now)
+	defer func() { retErr = errors.Join(retErr, duckErr) }()
+	var stateErr error
+	defer func() { retErr = errors.Join(retErr, stateErr) }()
 	s, err := c.receiver.State(ctx)
 	if elapsed := time.Since(started); elapsed > 250*time.Millisecond {
 		fmt.Fprintf(os.Stderr, "volume timing: receiver state=%s success=%t\n", elapsed.Round(time.Millisecond), err == nil)
 	}
+	stale := false
 	if err != nil {
-		c.playbackLock.release()
-		c.preview.gate(now, false, "receiver unavailable")
-		c.buttonSession.Store(false)
-		c.audioActive = false
-		c.volumeReady = false
-		c.ledOwned = false
-		c.ledState = ""
-		c.ledSuspended = true
-		return err
+		c.stateFailures++
+		switch {
+		case c.haveState && now.Sub(c.lastStateAt) <= receiverStateCacheLimit:
+			// One lost reply is not a disconnected sender. Reuse the last
+			// good state for indication and ducking, but never write volume
+			// or transport commands from it.
+			s = c.lastState
+			stale = true
+			// Keep driving indication and ducking from the cached state, but
+			// still report repeated failures so the control loop backs off
+			// instead of polling a wedged receiver every tick.
+			if c.stateFailures >= 3 {
+				stateErr = err
+			}
+			aliceButtonDebug("state: cached receiver state age=%s: %v", now.Sub(c.lastStateAt).Round(time.Millisecond), err)
+		case c.stateFailures < 3:
+			// Keep the previous session flags until the failure repeats.
+			return err
+		default:
+			c.receiverLost(ctx, now)
+			return err
+		}
+	} else {
+		c.stateFailures = 0
 	}
 	c.buttonSession.Store(s.Client != "" && s.Available)
 	if !validDB(s.DB) {
 		return errors.New("invalid AirPlay volume")
+	}
+	if !stale {
+		c.lastState = s
+		c.lastStateAt = now
+		c.haveState = true
 	}
 	if s.Client != c.client {
 		if c.client != "" && s.Client != "" {
@@ -625,7 +702,6 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		c.volumeReady = false
 		c.remotePending = false
 		c.nativeObserved = false
-		c.seen = nil
 		c.ledSuspended = false
 		c.ledState = ""
 		// The button handover is sender-independent and already validated by the
@@ -636,11 +712,14 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			c.releaseNative()
 		}
 	}
-	playbackErr := c.playbackHandoff(ctx, s, now)
-	if !s.Available || s.Client == "" {
-		// The sender's control channel is gone: a remembered pause must not keep
-		// the indication lit after AirPlay has left.
-		c.pausedUntil = time.Time{}
+	var playbackErr error
+	if !stale {
+		playbackErr = c.playbackHandoff(ctx, s, now)
+		if !s.Available || s.Client == "" {
+			// The sender's control channel is gone: a remembered pause must not keep
+			// the indication lit after AirPlay has left.
+			c.pausedUntil = time.Time{}
+		}
 	}
 	wasActive := c.active
 	c.audioActive = s.Active
@@ -701,17 +780,6 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 	if !wasActive {
 		c.volumeReady = false
 	}
-	if c.cfg.Ducking && now.Before(c.duckUntil) && now.Before(c.speechFreshUntil) {
-		if err = c.receiver.Gain(ctx, 20, 4500); err != nil {
-			return err
-		}
-	}
-	if c.cfg.Ducking && !c.duckUntil.IsZero() && !now.Before(c.duckUntil) {
-		if err = c.receiver.Gain(ctx, 100, 0); err != nil {
-			return err
-		}
-		c.duckUntil = time.Time{}
-	}
 	var nativeErr error
 	if c.cfg.NativePlayer && c.native != nil && !c.nativeArmUntil.IsZero() {
 		switch {
@@ -725,7 +793,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		// The bounded window is the freshness proof. Alice's own player can
 		// start several seconds after the utterance, so a stale speech event
 		// must not hide it: aliceIdle already excludes listening/speaking.
-		case c.aliceIdle && !now.Before(c.nativeNextAt):
+		case !stale && c.aliceIdle && !now.Before(c.nativeNextAt):
 			c.nativeNextAt = now.Add(time.Second)
 			if nativeErr = c.native.Pause(ctx); nativeErr != nil {
 				aliceButtonDebug("native: voice handover pause failed: %v", nativeErr)
@@ -737,7 +805,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 		}
 	}
 	var volumeErr error
-	if c.cfg.NativeVolume {
+	if c.cfg.NativeVolume && !stale {
 		volumeErr = c.syncVolume(ctx, s, now)
 	}
 	if c.preview.active(now) {
@@ -785,7 +853,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 			}
 		}
 		if state == "playing" && c.cfg.useSpectrum() && c.spectrum != nil && !c.ledFailed.Load() && c.spectrum.playing(now) {
-			// The dedicated animator paints at 10 Hz. The tick only publishes
+			// The dedicated animator paints at 20 Hz. The tick only publishes
 			// the gate and keeps the same ownership bookkeeping.
 			c.ledPlay.Store(true)
 			c.ledSolid.Store(false)
@@ -842,6 +910,49 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) error {
 	return errors.Join(playbackErr, nativeErr, volumeErr)
 }
 
+// A cached playing session can own both a kernel lock and a framebuffer
+// lease. Dropping the bookkeeping alone would leave the LED animator paused.
+func (c *sharedController) receiverLost(ctx context.Context, now time.Time) {
+	c.playbackLock.release()
+	c.preview.gate(now, false, "receiver unavailable")
+	c.buttonSession.Store(false)
+	c.haveState, c.active, c.audioActive = false, false, false
+	c.client, c.lastState = "", receiverState{}
+	c.volumeReady, c.remotePending, c.nativeObserved = false, false, false
+	c.pendingNative = -1
+	c.pausedUntil = time.Time{}
+	c.playbackPausedNative, c.playbackRetryAt = false, time.Time{}
+	c.releaseNative()
+	c.duckUntil = time.Time{} // the receiver expires the last gain lease itself
+	c.ledMu.Lock()
+	defer c.ledMu.Unlock()
+	if _, leased := c.station.(ringReleaser); leased {
+		c.releaseRing(ctx)
+	} else if c.ledOwned && c.aliceIdle {
+		_ = c.writeLEDOff(ctx)
+	}
+	c.ledOwned, c.ledState, c.ledSuspended = false, "", true
+}
+
+// refreshDucking renews or releases the stream-gain lease with its own short
+// budget. It runs before State so ducking does not depend on a property read
+// that may never answer.
+func (c *sharedController) refreshDucking(ctx context.Context, now time.Time) error {
+	if !c.cfg.Ducking || c.duckUntil.IsZero() {
+		return nil
+	}
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	if !now.Before(c.duckUntil) {
+		c.duckUntil = time.Time{}
+		return c.receiver.Gain(call, 100, 0)
+	}
+	if now.Before(c.speechFreshUntil) {
+		return c.receiver.Gain(call, 20, 4500)
+	}
+	return nil
+}
+
 // releaseNative ends a handover and terminates the SDK session; it is called
 // on expiry, sender change, inactivity and shutdown so no CLI process remains.
 func (c *sharedController) releaseNative() {
@@ -858,7 +969,7 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 	// A known new sender level wins after initial handoff. SetVolume still
 	// performs the backend's guarded write and readback; avoid only the
 	// redundant native read before that operation in the same tick budget.
-	if c.volumeReady && s.Available && s.Client != "" && validDB(s.DB) &&
+	if c.volumeReady && (s.Available || s.Classic) && s.Client != "" && validDB(s.DB) &&
 		math.Abs(s.DB-c.lastDB) > 0.01 &&
 		(!c.remotePending || math.Abs(s.DB-c.remoteOldDB) > 0.01) {
 		// A genuinely new phone adjustment supersedes an outstanding handoff.
@@ -905,7 +1016,19 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		// Start at the station's current native level, never at a remembered
 		// handset level. Publish it to the sender without writing native volume.
 		// Until its control channel is ready, keep native unchanged and retry.
-		if !s.Available || s.Client == "" {
+		if s.Client == "" || (!s.Available && !s.Classic) {
+			return nil
+		}
+		if !s.Available {
+			// Classic AirPlay (AirPlay 1) has no DACP availability flag, but its
+			// RTSP volume updates still reach AirplayVolume. Remember the first
+			// reported level as the baseline instead of applying it immediately:
+			// a phone with a high saved slider must not jump a quiet station on
+			// attach. Later sender changes still drive the station.
+			c.lastDB = s.DB
+			c.lastNative = native
+			c.pendingNative = -1
+			c.volumeReady = true
 			return nil
 		}
 		target := percentDB(native)
@@ -925,11 +1048,19 @@ func (c *sharedController) syncVolume(ctx context.Context, s receiverState, now 
 		c.pendingNative = -1
 		c.volumeReady = true
 	} else if math.Abs(s.DB-c.lastDB) > 0.01 {
+		// A status timeout can leave only retained D-Bus metadata.
+		if s.Client == "" || (!s.Classic && !s.Available) {
+			return nil
+		}
 		return c.applySenderVolume(ctx, s, now)
 	} else if native != c.lastNative && !now.Before(c.duckUntil) {
 		// Two stable observations suppress native transition/quantisation noise.
 		if c.pendingNative == native {
 			if !s.Available {
+				// Classic AirPlay has no remote volume notification; remember
+				// the station level so the pending branch does not spin.
+				c.lastNative = native
+				c.pendingNative = -1
 				return nil
 			}
 			fmt.Fprintf(os.Stderr, "volume: station native=%d%% -> sender db=%.2f\n", native, percentDB(native))
@@ -1006,6 +1137,22 @@ func (c *sharedController) close(ctx context.Context) {
 	}
 	c.releaseRing(ctx)
 	c.releaseNative()
+}
+
+// The animator checks its gates again under ledMu. Wait for any last
+// in-flight write before letting the firmware paint its speech overlay.
+func (c *sharedController) yieldRing(ctx context.Context) {
+	c.ledMu.Lock()
+	defer c.ledMu.Unlock()
+	if r, ok := c.station.(interface{ ReleaseForSpeech() error }); ok {
+		err := r.ReleaseForSpeech()
+		c.output.record(nil, [4]float64{}, true, err, time.Now())
+		if err != nil {
+			aliceButtonDebug("led: speech release failed: %v", err)
+		}
+		return
+	}
+	c.releaseRing(ctx)
 }
 
 // releaseRing hands a leased framebuffer ring back to the station. It is a

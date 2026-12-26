@@ -74,6 +74,14 @@ if ! grep -q dacp_monitor_ipv4_endpoint_callback dacp.c; then patch -p1 < "$ROOT
 if ! grep -q '"general.model"' shairport.c; then patch -p1 < "$ROOT/support/homepod-model.patch"; fi
 if ! grep -q 'cannot derive AirPlay identity' shairport.c; then patch -p1 < "$ROOT/support/mbedtls-ap2.patch"; fi
 if ! grep -q station_event_conn_lock ap2_event_receiver.c; then patch -p1 < "$ROOT/support/preplay-event-channel.patch"; fi
+# Do not silently reuse the earlier partial patch in an incremental tree.
+if ! grep -q 'org.gnome.ShairportSync.Busy' dbus/dbus-service.c; then
+  if grep -q SO_RCVTIMEO ap2_event_receiver.c; then
+    echo "Old control patch in $out/sps; use a fresh build directory" >&2
+    exit 1
+  fi
+  patch --batch --fuzz=0 -p1 < "$ROOT/support/dbus-main-loop.patch"
+fi
 autoreconf -fi > "$out/autoreconf.log" 2>&1
 ./configure --host="$triplet" --with-os=linux --with-alsa --with-metadata --with-avahi \
  --with-ssl=mbedtls --with-airplay-2 --without-soxr --with-dbus-interface \

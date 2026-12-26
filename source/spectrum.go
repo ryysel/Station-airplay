@@ -58,7 +58,9 @@ type spectrumTap struct {
 	gain [3]float64
 	// lut maps nominal artwork colours to the colours the LEDs should show.
 	// It is nil while every point is identity, keeping the old fast path.
-	lut *colorLUT
+	lut       *colorLUT
+	lava      *lavaAnimator
+	lavaPanel bool
 	// eqMode paints the three audio bands (bass, middle, treble) as an
 	// equalizer instead of following the artwork palette.
 	eqMode      bool
@@ -337,6 +339,12 @@ func (t *spectrumTap) colorize(in []string) []string {
 	return in
 }
 
+func (t *spectrumTap) lavaActive() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lava != nil
+}
+
 func (t *spectrumTap) playing(now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -472,6 +480,16 @@ func (t *spectrumTap) rawFrame(n int, level uint8) []string {
 	lut := t.lut
 	eqMode, eqIntensity := t.eqMode, t.eqIntensity
 	bands, peaks := t.state.bands, t.state.peaks
+	if lava := t.lava; lava != nil {
+		panel := t.lavaPanel
+		t.mu.Unlock()
+		if brightness <= 0 {
+			brightness = 1
+		}
+		scale := math.Min(1, float64(level)/200)
+		frame := lava.frame(time.Now(), bands, n, panel, gain, scale*brightness, ceiling)
+		return t.colorize(frame)
+	}
 	if satBoost < 1 {
 		satBoost = 1
 	}

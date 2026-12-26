@@ -108,6 +108,25 @@ func TestStation2ReleaseHandsTheRingBackWithoutBlack(t *testing.T) {
 	}
 }
 
+func TestStation2ReleaseClearsParkedFirmwareFrame(t *testing.T) {
+	fb, path := openTestStation2LED(t, "32", 4)
+	// Simulate a leased hardware animator that was running when Show painted.
+	fb.pid, fb.tid = 123, 456
+	if err := fb.Show(context.Background(), "paused", 200); err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, make([]byte, len(got))) {
+		t.Fatal("release left the stale AirPlay frame when the firmware did not repaint")
+	}
+}
+
 func TestStation2BusyLeaseDoesNotWrite(t *testing.T) {
 	fb, path := openTestStation2LED(t, "32", 4)
 	fb.attach = func() error { return errors.New("ptrace denied") }
@@ -340,4 +359,45 @@ func TestStation2PreviewWatcherExpiresForgottenFrame(t *testing.T) {
 		_, statErr := os.Stat(frame)
 		return os.IsNotExist(statErr) && !fb.PreviewActive()
 	})
+}
+
+func TestStation2ReleasePreservesFirmwareRepaint(t *testing.T) {
+	fb, path := openTestStation2LED(t, "24", 3)
+	fb.pid, fb.tid = 123, 456
+	if err := fb.Show(context.Background(), "playing", 190); err != nil {
+		t.Fatal(err)
+	}
+	overlay := bytes.Repeat([]byte{0x11, 0x33, 0x77}, station2LEDs)
+	if err := os.WriteFile(path, overlay, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := fb.Release(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, overlay) {
+		t.Fatal("firmware frame overwritten", err)
+	}
+}
+
+func TestStation2SpeechYieldsWithoutClearing(t *testing.T) {
+	fb, path := openTestStation2LED(t, "32", 4)
+	fb.pid, fb.tid = 123, 456
+	ctx := context.Background()
+	if err := fb.Show(ctx, "playing", 190); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _, _ := testControls()
+	c.station = framebufferStation{fb: fb}
+	c.active = true
+	if err := c.speech(ctx, speechEvent{Phase: "listening"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || fb.tid != 0 || fb.lastFrame != nil || !bytes.Equal(before, got) {
+		t.Fatal("speech handoff wrote a frame or kept the lease", err)
+	}
 }

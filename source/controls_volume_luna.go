@@ -16,14 +16,17 @@ package main
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"strconv"
 	"time"
 )
 
 type lunaControlVolume struct {
-	api *yamAPI
+	api          *yamAPI
+	directMaster bool
 }
 
-func newLunaControlVolume(api *yamAPI) (*lunaControlVolume, error) {
+func newLunaControlVolume(api *yamAPI, directMaster bool) (*lunaControlVolume, error) {
 	if api == nil {
 		return nil, errors.New("Luna volume requires the runtime API")
 	}
@@ -36,7 +39,7 @@ func newLunaControlVolume(api *yamAPI) (*lunaControlVolume, error) {
 	server := *api
 	server.base = root
 	server.client = &client
-	return &lunaControlVolume{api: &server}, nil
+	return &lunaControlVolume{api: &server, directMaster: directMaster}, nil
 }
 
 func (v *lunaControlVolume) Backend() string { return "Luna /api/volume" }
@@ -78,6 +81,22 @@ func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, er
 	if pct < 0 || pct > 100 {
 		return 0, errors.New("volume must be 0..100")
 	}
+	// Luna's HTTP setter waits for the vendor volume service (~1.5 s on
+	// Station 2). Only that verified model writes ALSA Master directly first;
+	// other models keep Luna as the only writer, since a direct mixer write may
+	// not update Luna's logical level there. The HTTP path remains a fallback
+	// and the final readback guard stays unchanged.
+	if v.directMaster {
+		fast, cancel := context.WithTimeout(ctx, receiverCallTimeout)
+		err := exec.CommandContext(fast, "amixer", "-q", "sset", "Master", strconv.Itoa(pct)+"%").Run()
+		if err == nil {
+			if actual, readErr := v.GetVolume(fast); readErr == nil && volumeMatches(actual, pct) {
+				cancel()
+				return actual, nil
+			}
+		}
+		cancel()
+	}
 	var applied lunaVolumeState
 	if err := v.api.requestContext(ctx, "POST", "/api/volume/set", map[string]int{"percent": pct}, &applied); err != nil {
 		return 0, err
@@ -89,8 +108,17 @@ func (v *lunaControlVolume) SetVolume(ctx context.Context, pct int) (float64, er
 	// Preserve the existing readback guard. A coarse hardware grid must be
 	// described and tested explicitly, not accepted by widening the tolerance
 	// for every station: that could hide an ignored write.
-	if diff := actual - float64(pct); diff > 5 || diff < -5 {
+	if !volumeMatches(actual, pct) {
 		return 0, errors.New("Luna volume readback did not match")
 	}
 	return actual, nil
+}
+
+// Never report a non-zero readback as a successful mute.
+func volumeMatches(actual float64, target int) bool {
+	if target == 0 {
+		return actual == 0
+	}
+	diff := actual - float64(target)
+	return diff >= -5 && diff <= 5
 }

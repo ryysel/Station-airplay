@@ -333,3 +333,129 @@ func TestMissingControlsConfigDisablesControls(t *testing.T) {
 		t.Fatal("malformed configuration must still fail")
 	}
 }
+
+func TestControlStateCacheAndFailureBudget(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	if err := c.tick(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("healthy tick did not establish session")
+	}
+	r.fail = true
+	c.lastStateAt = time.Now()
+	if err := c.tick(ctx, now.Add(time.Second)); err != nil {
+		t.Fatalf("fresh cache must hide one failure: %v", err)
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("one timeout reset the session")
+	}
+	c.lastStateAt = time.Now().Add(-10 * time.Second)
+	if err := c.tick(ctx, now.Add(10*time.Second)); err == nil {
+		t.Fatal("expired cache must report the failure")
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("second consecutive failure reset the session")
+	}
+	for i := 0; i < 3 && c.active; i++ {
+		_ = c.tick(ctx, now.Add(time.Duration(11+i)*time.Second))
+	}
+	if c.volumeReady {
+		t.Fatal("repeated failures did not reset the session")
+	}
+}
+
+func TestControlCacheStillBacksOffAfterRepeatedFailures(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	if err := c.tick(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	r.fail = true
+	for i := 1; i <= 3; i++ {
+		err := c.tick(ctx, now.Add(time.Duration(i)*250*time.Millisecond))
+		if i < 3 && err != nil {
+			t.Fatalf("failure %d reported too early: %v", i, err)
+		}
+		if i == 3 && err == nil {
+			t.Fatal("third failure within cache window was hidden from backoff")
+		}
+	}
+	if !c.active || !c.volumeReady {
+		t.Fatal("cached state was not preserved while backing off")
+	}
+}
+
+func TestControlDuckRenewsBeforeStateFailure(t *testing.T) {
+	c, r, _ := testControls()
+	ctx := context.Background()
+	now := time.Now()
+	c.active = true
+	c.speechFreshUntil = now.Add(time.Hour)
+	c.duckUntil = now.Add(time.Hour)
+	r.fail = true
+	before := len(r.gains)
+	if err := c.tick(ctx, now); err == nil {
+		t.Fatal("receiver failure not reported")
+	}
+	if len(r.gains) != before+1 || r.gains[len(r.gains)-1][0] != 20 {
+		t.Fatal("duck lease was not renewed before State")
+	}
+}
+
+func TestControlsBackoff(t *testing.T) {
+	for failures, want := range map[int]time.Duration{
+		0: 0, 1: 500 * time.Millisecond, 2: time.Second,
+		3: 2 * time.Second, 4: 4 * time.Second, 10: 4 * time.Second,
+	} {
+		if got := controlsBackoff(failures); got != want {
+			t.Fatalf("%d: %s, want %s", failures, got, want)
+		}
+	}
+}
+
+func TestClassicAirPlaySenderVolumeDrivesStation(t *testing.T) {
+	c, r, s := testControls()
+	r.s.Active = true
+	r.s.Available = false // Classic AirPlay ("AirPlay 1") has no DACP availability
+	r.s.Classic = true
+	r.s.Client = "classic-sender"
+	r.s.DB = percentDB(60)
+	s.v = 30
+	now := time.Now()
+	if err := c.tick(context.Background(), now); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sets) != 0 {
+		t.Fatalf("classic attach applied a remembered sender level: %v", s.sets)
+	}
+	if !c.volumeReady || c.lastNative != 30 {
+		t.Fatalf("classic attach did not keep the station level: ready=%v native=%d", c.volumeReady, c.lastNative)
+	}
+	r.s.DB = percentDB(72)
+	if err := c.tick(context.Background(), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.sets) != 1 || s.sets[0] != 72 {
+		t.Fatalf("classic sender volume change did not drive station: %v", s.sets)
+	}
+	if len(r.volumes) != 0 {
+		t.Fatalf("classic sender must not receive AP2 remote volume: %v", r.volumes)
+	}
+	s.v = 80
+	if err := c.tick(context.Background(), now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.tick(context.Background(), now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.volumes) != 0 {
+		t.Fatalf("station change must not publish AP2 volume to classic sender: %v", r.volumes)
+	}
+	if c.lastNative != 80 || c.pendingNative != -1 {
+		t.Fatalf("station level was not remembered: native=%d pending=%d", c.lastNative, c.pendingNative)
+	}
+}

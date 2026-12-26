@@ -14,20 +14,34 @@ import (
 const receiverBusName = "org.gnome.ShairportSync"
 const remoteInterface = receiverBusName + ".RemoteControl"
 
-type dbusReceiver struct{ conn *dbus.Conn }
+// A control tick has a 4 s budget shared by several D-Bus calls. Keep each
+// call shorter than that, and keep the last good receiver state briefly so
+// one lost reply does not look like a disconnected sender.
+const (
+	receiverCallTimeout     = 700 * time.Millisecond
+	receiverStateCacheLimit = 5 * time.Second
+)
+
+type dbusReceiver struct {
+	conn           *dbus.Conn
+	statusFailures int
+	statusRetryAt  time.Time
+}
 
 func openReceiver(bus string) (*dbusReceiver, error) {
 	c, err := dbus.Connect("unix:path=" + bus)
 	if err != nil {
 		return nil, err
 	}
-	return &dbusReceiver{c}, nil
+	return &dbusReceiver{conn: c}, nil
 }
 func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	o := r.conn.Object(receiverBusName, "/org/gnome/ShairportSync")
 	get := func(iface string) (map[string]dbus.Variant, error) {
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		defer done()
 		var props map[string]dbus.Variant
-		err := o.CallWithContext(ctx, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
+		err := o.CallWithContext(call, "org.freedesktop.DBus.Properties.GetAll", 0, iface).Store(&props)
 		return props, err
 	}
 	a, err := get(receiverBusName)
@@ -64,21 +78,57 @@ func (r *dbusReceiver) State(ctx context.Context) (receiverState, error) {
 	var version uint32
 	var modern bool
 	var client string
-	err = o.CallWithContext(ctx, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
-	if err == nil && version == 1 && modern && client != "" {
-		s.Connected = true
-		s.Client = client
-		s.Available = true
+	// Best effort: an optional status method must not discard properties
+	// that were already read. Classic metadata remains the fallback.
+	// A wedged status handler blocks shairport's main loop for everyone, so
+	// after a timeout stop asking for a while instead of every tick.
+	if time.Now().After(r.statusRetryAt) {
+		call, done := context.WithTimeout(ctx, receiverCallTimeout)
+		statusErr := o.CallWithContext(call, receiverBusName+".GetControlStatus", 0).Store(&version, &modern, &client)
+		done()
+		if statusErr != nil {
+			var remote dbus.Error
+			if errors.As(statusErr, &remote) && remote.Name == receiverBusName+".Busy" {
+				return receiverState{}, statusErr
+			}
+			if ctx.Err() != nil {
+				return receiverState{}, ctx.Err()
+			}
+			version, modern, client = 0, false, ""
+			r.statusFailures++
+			r.statusRetryAt = time.Now().Add(receiverCallTimeout * time.Duration(1<<min(r.statusFailures, 6)))
+		} else {
+			r.statusFailures = 0
+			r.statusRetryAt = time.Time{}
+		}
 	}
-	return s, nil
+	return withControlStatus(s, version, modern, client), nil
 }
+
+func withControlStatus(s receiverState, version uint32, modern bool, client string) receiverState {
+	if version != 1 || client == "" {
+		return s
+	}
+	if modern {
+		s.Connected, s.Available = true, true
+	} else {
+		// The DACP property may still refer to the previous sender.
+		s.Classic = true
+		s.Available = s.Available && s.Client == client
+	}
+	s.Client = client
+	return s
+}
+
 func (r *dbusReceiver) Command(ctx context.Context, command string) error {
 	switch command {
 	case "Pause", "Play", "Next", "Previous":
 	default:
 		return errors.New("unsupported remote method")
 	}
-	return r.conn.Object(receiverBusName, "/org/gnome/ShairportSync").CallWithContext(ctx, remoteInterface+"."+command, 0).Err
+	call, done := context.WithTimeout(ctx, receiverCallTimeout)
+	defer done()
+	return r.conn.Object(receiverBusName, "/org/gnome/ShairportSync").CallWithContext(call, remoteInterface+"."+command, 0).Err
 }
 func (r *dbusReceiver) Volume(ctx context.Context, v float64) error {
 	if !validDB(v) {
@@ -192,7 +242,7 @@ func serveControlsUI(ctx context.Context, bus string, api *yamAPI, d yamDevice, 
 		}
 	}
 	c := &sharedController{cfg: cfg, receiver: r, station: station, ledCount: ledCount, rendererUpdate: observer, spectrum: spectrum}
-	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock"}
+	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock", externalDisplay: d.Model == "yandexstation_2" && !cfg.LEDs}
 	defer c.playbackLock.release()
 	c.device = d
 	c.preview = &ledPreview{}
@@ -265,7 +315,11 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 		defer done()
 		c.close(stop)
 	}()
-	events := make(chan speechEvent, 8)
+	type speechDelivery struct {
+		event   speechEvent
+		handled chan struct{}
+	}
+	events := make(chan speechDelivery, 8)
 	speechDone := make(chan struct{})
 	if cfg.Voice || cfg.Ducking || cfg.LEDs {
 		go func() {
@@ -274,15 +328,29 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 				var event *speechEvent
 				err := api.requestContext(ctx, "POST", "/speech/next", map[string]any{}, &event)
 				if err == nil && event != nil {
+					delivery := speechDelivery{event: *event}
+					// Luna has one claim slot per plugin. A subsequent poll
+					// returning idle or a different request would invalidate
+					// this final before the control loop can claim it.
+					if cfg.Voice && event.Final && !event.InitialSnapshot && event.RequestID != "" {
+						delivery.handled = make(chan struct{})
+					}
 					select {
-					case events <- *event:
+					case events <- delivery:
 					case <-ctx.Done():
 						return
+					}
+					if delivery.handled != nil {
+						select {
+						case <-delivery.handled:
+						case <-ctx.Done():
+							return
+						}
 					}
 				}
 				if err != nil {
 					select {
-					case events <- speechEvent{Phase: "unavailable"}:
+					case events <- speechDelivery{event: speechEvent{Phase: "unavailable"}}:
 					case <-ctx.Done():
 						return
 					}
@@ -306,8 +374,10 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			lastError = time.Now()
 		}
 	}
-	tick := time.NewTicker(controlsTickInterval(c.device))
-	defer tick.Stop()
+	interval := controlsTickInterval(c.device)
+	next := time.NewTimer(interval)
+	defer next.Stop()
+	failures := 0
 	for {
 		select {
 		case <-ctx.Done():
@@ -318,22 +388,64 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 				report(c.group(step, bridge, m, time.Now()))
 				done()
 			}
-		case e := <-events:
+		case delivery := <-events:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
-			report(c.speech(step, e, time.Now()))
+			err := c.speech(step, delivery.event, time.Now())
 			done()
+			if delivery.handled != nil {
+				close(delivery.handled)
+			}
+			report(err)
 		case <-buttonEvents:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			report(c.button(step, time.Now()))
 			done()
-		case now := <-tick.C:
+		case <-next.C:
+			now := time.Now()
 			step, done := context.WithTimeout(ctx, 4*time.Second)
-			report(c.tick(step, now))
+			err := c.tick(step, now)
+			report(err)
 			done()
+			if err != nil {
+				failures++
+			} else {
+				failures = 0
+			}
+			next.Reset(c.nextTickDelay(interval, failures, now, time.Now()))
 		}
 		if c.rendererUpdate != nil {
 			c.rendererUpdate(c.rendererState(time.Now()))
 		}
+	}
+}
+
+// Do not add a full retry delay to the time already spent on D-Bus.
+// While ducking, reserve room for the next Gain call and wake on expiry.
+func (c *sharedController) nextTickDelay(interval time.Duration, failures int, started, now time.Time) time.Duration {
+	delay := max(interval, controlsBackoff(failures))
+	if c.cfg.Ducking && !c.duckUntil.IsZero() {
+		deadline := min(c.duckUntil.Sub(now), 2*time.Second-now.Sub(started))
+		delay = min(delay, max(50*time.Millisecond, deadline))
+	}
+	return delay
+}
+
+// controlsBackoff spaces retries after a failed control tick: one lost reply
+// should not keep the loop hammering a wedged receiver.
+func controlsBackoff(failures int) time.Duration {
+	switch {
+	case failures <= 0:
+		return 0
+	case failures == 1:
+		return 500 * time.Millisecond
+	case failures == 2:
+		return time.Second
+	case failures == 3:
+		return 2 * time.Second
+	default:
+		// Stay below the 4.5 s ducking lease so a delayed renewal cannot
+		// let the lease expire while the control loop is backing off.
+		return 4 * time.Second
 	}
 }
 
@@ -371,7 +483,7 @@ func controlsVolume(ctx context.Context, api *yamAPI, d yamDevice, cfg controlsC
 		// Luna is the only station-volume owner on this path. Its backend
 		// handles hardware differences; a failed HTTP request must not trigger
 		// a second, independent mixer write from the AirPlay plugin.
-		v, err := newLunaControlVolume(api)
+		v, err := newLunaControlVolume(api, d.Model == "yandexstation_2")
 		if err != nil {
 			return nil, err
 		}
@@ -552,6 +664,14 @@ func configureSpectrum(d yamDevice, cfg controlsConfig, tap *spectrumTap) error 
 	}
 	configureSolidFloor(d, tap)
 	tap.mu.Lock()
+	if cfg.SpectrumMode == "lava" {
+		if tap.lava == nil {
+			tap.lava = &lavaAnimator{}
+		}
+		tap.lavaPanel = d.Model == "yandexstation_2"
+	} else {
+		tap.lava = nil
+	}
 	tap.eqMode = cfg.SpectrumMode == "eq"
 	tap.eqIntensity = eqIntensity
 	tap.ledLevel.Store(uint32(spectrumLEDLevel(cfg)))

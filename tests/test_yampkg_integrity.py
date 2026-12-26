@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import tarfile
 import tempfile
@@ -29,6 +30,18 @@ class IntegrityTests(unittest.TestCase):
         buffer.seek(0)
         with tarfile.open(fileobj=buffer) as archive:
             pkg.verify_archive_payload(archive, {"files_sha256": actual if hashes is None else hashes})
+
+    def test_armhf_receiver_matches_control_sources(self):
+        record = json.loads((ROOT / "third_party/controls-armhf.json").read_text())
+        expected = record["sha256"]
+        for path in ("support/dbus-main-loop.patch", "bin/shairport-sync-ap2"):
+            self.assertIn(path, expected)
+        for path, digest in expected.items():
+            with self.subTest(path=path):
+                self.assertEqual(pkg.sha256_file(ROOT / path), digest)
+        receiver = (ROOT / "bin/shairport-sync-ap2").read_bytes()
+        self.assertIn(b"org.gnome.ShairportSync.Busy", receiver)
+        self.assertEqual(int.from_bytes(receiver[18:20], "little"), 40)
 
     def test_valid_modes_and_complete_hashes(self):
         self.check([(PREFIX + "bin/station-airplay", 0o755, b"elf"),

@@ -124,8 +124,10 @@ func TestControlTickTracksLiveSenderForButtonPolling(t *testing.T) {
 	receiver.s = receiverState{Available: true, Client: "sender", DB: percentDB(30)}
 	c.buttonSession.Store(true)
 	receiver.fail = true
-	if err := c.tick(context.Background(), now.Add(2*time.Second)); err == nil {
-		t.Fatal("expected receiver error")
+	// One lost reply is served from the last good state: the cached sender is
+	// empty here, so button polling is still disabled without failing the tick.
+	if err := c.tick(context.Background(), now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
 	}
 	if c.buttonSession.Load() {
 		t.Fatal("receiver error kept button polling enabled")

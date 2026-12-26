@@ -558,6 +558,18 @@ def build_target(
         plugin = Path(stage) / PLUGIN_REL
         (plugin / "bin/station-airplay").write_bytes(binary)
         os.chmod(plugin / "bin/station-airplay", 0o755)
+        # A published bundle already contains the helper and web panel.
+        # Refresh the page alongside the receiver so new modes are selectable.
+        panel = plugin.parent / "airplay.panel" / "index.html"
+        if panel.is_file():
+            copy_payload_file(ROOT / "panel/index.html", panel, executable=False)
+        notices = [ROOT / "LICENSES/Station-Music-Light-MIT.txt"]
+        notices.extend(sorted((ROOT / "LICENSES/controls-runtime/armhf").glob("*.copyright")))
+        for notice in notices:
+            copy_payload_file(notice, plugin / notice.relative_to(ROOT))
+        # The non-UPX path must not silently ship the base's old D-Bus service.
+        if not slim:
+            copy_payload_file(ROOT / "bin/shairport-sync-ap2", plugin / "bin/shairport-sync-ap2", executable=True)
         packed = []
         if slim:
             reconcile_runtime(plugin, manifest, target)
@@ -616,7 +628,7 @@ def build_target(
         if out.exists() and not force:
             raise SystemExit("%s exists; pass --force to replace it" % out)
         subprocess.run(
-            ["tar", "-I", PACK_ZSTD, "-cf", str(out), MANIFEST, "files"],
+            ["tar", "-I", PACK_ZSTD, "-cf", str(out.resolve()), MANIFEST, "files"],
             cwd=stage,
             check=True,
         )
