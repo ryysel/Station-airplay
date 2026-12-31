@@ -266,7 +266,7 @@ def verify_base(stage, manifest):
             raise SystemExit("base package hash mismatch: %s" % relative)
 
 
-def patch_plugin(path, base_version, version, models_append=()):
+def patch_plugin(path, base_version, version, models_append=(), *, target):
     text = Path(path).read_text()
     old = 'version = "%s"' % base_version
     if text.count(old) != 1:
@@ -276,6 +276,12 @@ def patch_plugin(path, base_version, version, models_append=()):
         if text.count(OLD_PERMISSIONS) != 1:
             raise SystemExit("%s: cannot add narrow permissions" % path)
         text = text.replace(OLD_PERMISSIONS, NEW_PERMISSIONS, 1)
+    if target != "mango" and '"input.play_pause"' in text:
+        raise SystemExit("unexpected Street permission on %s" % target)
+    if target == "mango" and '"input.play_pause"' not in text:
+        if text.count('"input.alice"') != 1:
+            raise SystemExit("unexpected Street input permissions")
+        text = text.replace('"input.alice"', '"input.alice", "input.play_pause"', 1)
     if models_append:
         match = re.search(r"^models = (\[.*\])$", text, re.MULTILINE)
         if not match:
@@ -605,6 +611,7 @@ def build_target(
             base_version,
             version,
             target.get("models_append", []),
+            target=target["target"],
         )
         if not target["config"]["voice"]:
             strip_voice_commands(plugin / "plugin.toml")

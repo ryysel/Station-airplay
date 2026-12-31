@@ -126,8 +126,8 @@ assert by_target["yandexmicro"]["config"] == {
     "alice_button": False,
     **SPECTRUM,
 }
-assert by_target["mango"]["config"]["native_volume"] is False
-assert by_target["mango"]["config"]["native_player"] is False
+assert by_target["mango"]["config"]["native_volume"] is True
+assert by_target["mango"]["config"]["native_player"] is True
 assert by_target["mango"]["config"]["alice_button"] is False
 
 # Mini 3 Pro reuses the Mini 3 runtime but adds the AArch64 receiver assets.
@@ -165,6 +165,28 @@ for target in matrix["targets"]:
             subprocess.run(["sh", "-n", path], check=True)
         finally:
             pathlib.Path(path).unlink()
+
+# Repacking a Street base must not duplicate the permission, and it must
+# never leak to a different target through a reused base manifest.
+with tempfile.TemporaryDirectory() as directory:
+    manifest = pathlib.Path(directory) / "plugin.toml"
+    for permissions in (module.OLD_PERMISSIONS, module.NEW_PERMISSIONS):
+        for model in by_target:
+            manifest.write_text('version = "1"\n' + permissions + "\n")
+            for version in (1, 2):
+                module.patch_plugin(manifest, str(version), str(version + 1), target=model)
+                line = manifest.read_text().splitlines()[1]
+                granted = json.loads(line.split(" = ", 1)[1])
+                assert granted.count("input.play_pause") == int(model == "mango"), model
+                assert granted.count("input.alice") == 1
+                assert granted.count("media.native") == 1
+            if model == "mango":
+                try:
+                    module.patch_plugin(manifest, "3", "4", target="plum")
+                except SystemExit as exc:
+                    assert "unexpected Street permission" in str(exc)
+                else:
+                    raise AssertionError("accepted Street input permission on plum")
 
 # The clean-install enable hook must survive a missing Luna settings file.
 postinstall = ROOT / "release/yampkg/airplay-postinstall.sh"

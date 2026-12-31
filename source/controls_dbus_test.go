@@ -13,7 +13,8 @@ import (
 
 type mockRemoteService struct{ calls chan string }
 
-func (s *mockRemoteService) Pause() *dbus.Error { s.calls <- "Pause"; return nil }
+func (s *mockRemoteService) PlayPause() *dbus.Error { s.calls <- "PlayPause"; return nil }
+func (s *mockRemoteService) Pause() *dbus.Error     { s.calls <- "Pause"; return nil }
 func (s *mockRemoteService) SetAirplayVolume(v float64) *dbus.Error {
 	if !validDB(v) {
 		return dbus.NewError("fixture.Invalid", nil)
@@ -88,13 +89,16 @@ func TestPrivateDBusControlWireContract(t *testing.T) {
 	if e = r.Command(ctx, "Pause"); e != nil {
 		t.Fatal(e)
 	}
+	if e = r.Command(ctx, "PlayPause"); e != nil {
+		t.Fatal(e)
+	}
 	if e = r.Volume(ctx, -9); e != nil {
 		t.Fatal(e)
 	}
 	if e = r.Gain(ctx, 20, 4500); e != nil {
 		t.Fatal(e)
 	}
-	for _, want := range []string{"Pause", "Volume", "Gain"} {
+	for _, want := range []string{"Pause", "PlayPause", "Volume", "Gain"} {
 		select {
 		case got := <-calls:
 			if got != want {

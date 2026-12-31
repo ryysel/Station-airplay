@@ -1,10 +1,11 @@
 {
   "receiver": "Shairport Sync 5.6.3 ARMhf, Mbed TLS, D-Bus",
   "build": "Debian bullseye cross toolchain; see source/BUILD.md",
-  "hardware_tested": false,
+  "hardware_tested": true,
+  "hardware_test_scope": "Mango DVT, firmware 0.380.1.18.4961649136.20261217.104; see docs/UNVERIFIED_MODELS.md",
   "sha256": {
-    "bin/shairport-sync-ap2": "f001a47297429481cf8260c8c7687bb0461ae27b9dc5580e176e3f336df60151",
-    "scripts/build-controls-runtime.sh": "1d1dc02d46ce4e919cb7f2595cceed1982052d1cbe1c82394ba2f3692a52e122",
+    "bin/shairport-sync-ap2": "e016c61d14b91a1cee18eb6bd9f729e5c3e62b36cd2aed10bb0c993c398bb351",
+    "scripts/build-controls-runtime.sh": "f0a16e640423a91c291719455bc76df7a3141522a4edf21056cc971c8ecb4ca6",
     "scripts/prepare-armhf-deps.sh": "128b77f89b2bb10d35ae5037630d987d2096c51b82e27676cf9934c3b59f118d",
     "scripts/prepare-build.sh": "4f15766930c8670ab10a7abbd2c09a146f66d0e22e7a7c0f2163d74c66afb3c9",
     "third_party/shairport-sync-5.6.3.tar.gz": "670f9cefdb9c2d70f7df71890e63ab0a31d08a815dd0734245d935bfd01e766e",
@@ -17,7 +18,7 @@
     "support/homepod-model.patch": "1a0a4b6ea3a8a61e78ca947ca6970169e3f635523379ef724e3e9ed99b1e9c88",
     "support/mbedtls-ap2.patch": "2cf4d9d585d665c9fe7e29b700fe1995907132910078c6c10d50c5dc73b06bc8",
     "support/preplay-event-channel.patch": "1a2c0444758082b75dd757dec12d4aca44b3c93c65c7b87e547434b7d90685a2",
-    "support/dbus-main-loop.patch": "95671774138fec29d6f609f4ab95a605885661575caba698d7b9832ae5429ac9",
+    "support/dbus-main-loop.patch": "74e1737447ade1846848f197b0961be140328e1c0722a6f489c4a4f50f0387ab",
     "LICENSES/controls-runtime/armhf/libffi7.copyright": "7258c8acc378030d8dbe1fcdf394e915769fa31dcbaf3d2991d9a79891f3bcdc",
     "LICENSES/controls-runtime/armhf/libgcrypt20-dev.copyright": "8f11910ef604ead72fbdc0c0caa641e3f955f66c4868175310ed7290e32b0f37",
     "LICENSES/controls-runtime/armhf/libglib2.0-0.copyright": "f65e92234e97932114d94d72fc898fcddc854345f77caae80af26ad5cd94cce8",

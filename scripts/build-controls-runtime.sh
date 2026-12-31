@@ -86,6 +86,10 @@ if ! grep -q 'alsa: XRUN before writing' audio_alsa.c; then
   echo "Stale ALSA patch in $out/sps; use a fresh build directory" >&2
   exit 1
 fi
+if ! grep -q 'Each new RTSP request needs its own backend flush' player.c; then
+  echo "Stale player flush patch in $out/sps; use a fresh build directory" >&2
+  exit 1
+fi
 autoreconf -fi > "$out/autoreconf.log" 2>&1
 ./configure --host="$triplet" --with-os=linux --with-alsa --with-metadata --with-avahi \
  --with-ssl=mbedtls --with-airplay-2 --without-soxr --with-dbus-interface \

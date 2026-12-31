@@ -98,14 +98,15 @@ func runSpectrumLEDs(ctx context.Context, c *sharedController, tap *spectrumTap,
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	var lastErr time.Time
+	var lastErr, retryAt, slowUntil time.Time
+	var backoff time.Duration
 	var shown []string
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			if c.preview.active(time.Now()) {
+		case now := <-ticker.C:
+			if now.Before(retryAt) || c.preview.active(now) {
 				continue
 			}
 			// Read the brightness every tick: the panel changes it live.
@@ -121,7 +122,7 @@ func runSpectrumLEDs(ctx context.Context, c *sharedController, tap *spectrumTap,
 				continue
 			}
 			c.ledMu.Lock()
-			if c.preview.active(time.Now()) {
+			if ctx.Err() != nil || c.preview.active(time.Now()) {
 				c.ledMu.Unlock()
 				continue
 			}
@@ -134,21 +135,42 @@ func runSpectrumLEDs(ctx context.Context, c *sharedController, tap *spectrumTap,
 			} else {
 				shown = blendFrames(shown, colors, .45)
 			}
+			started := time.Now()
 			err := c.writeLEDColors(ctx, shown)
 			c.ledMu.Unlock()
+			if c.device.Model == "mango" {
+				// Don't immediately submit the tick queued behind a slow
+				// HTTP write. Leave time for speech and volume on Street.
+				finished := time.Now()
+				if err != nil || finished.Sub(started) >= 2*interval {
+					slowUntil = finished.Add(2 * time.Second)
+				}
+				if finished.Before(slowUntil) {
+					retryAt = finished.Add(interval)
+				}
+			}
 			if err != nil {
 				if errors.Is(err, errFramebufferBusy) {
 					// The station has not released its LED thread yet. Keep the
 					// animator alive; the next tick retries the lease.
 					continue
 				}
-				c.ledFailed.Store(true)
+				// Drop the failed frame. Re-render from current PCM after a
+				// bounded delay, rechecking speech and preview on every attempt.
+				if backoff == 0 {
+					backoff = 150 * time.Millisecond
+				} else {
+					backoff = min(2*backoff, 2*time.Second)
+				}
+				retryAt = time.Now().Add(backoff)
+				shown = nil
 				if time.Since(lastErr) > 10*time.Second {
 					fmt.Fprintf(os.Stderr, "airplay spectrum: LED frame: %v\n", err)
 					lastErr = time.Now()
 				}
-				return
+				continue
 			}
+			backoff = 0
 		}
 	}
 }

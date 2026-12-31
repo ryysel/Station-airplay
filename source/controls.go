@@ -18,7 +18,9 @@ import (
 )
 
 type controlsConfig struct {
-	configPath string
+	streetFiltered bool
+	streetButton   bool // Runtime capability, independent of the Alice shortcut.
+	configPath     string
 	// DefaultsVersion records which release's defaults this file has already
 	// been migrated through; missing means 2.1.4 or older.
 	DefaultsVersion int `json:"defaults_version,omitempty"`
@@ -296,7 +298,7 @@ type sharedController struct {
 	spectrum                    *spectrumTap
 	ledMu                       sync.Mutex
 	output                      ledOutput
-	ledPlay, ledFailed          atomic.Bool
+	ledPlay                     atomic.Bool
 	ledSolid                    atomic.Bool
 	observedNative              int
 	nativeObserved              bool
@@ -324,8 +326,10 @@ type sharedController struct {
 	// buttonSession gates the Luna Alice long-poll. Without a live sender the
 	// stock firmware owns the button, and polling would only burn CPU on a
 	// small device while competing with the vendor stack.
-	buttonSession  atomic.Bool
-	rendererUpdate func(rendererControlState)
+	streetSession     atomic.Pointer[streetSession]
+	streetLastRelease int64
+	buttonSession     atomic.Bool
+	rendererUpdate    func(rendererControlState)
 }
 
 // On Street a successful RGB write detaches the firmware triggers. Merely
@@ -464,9 +468,23 @@ func (c *sharedController) speechTransport(ctx context.Context, e speechEvent, n
 			aliceButtonDebug("native: early pause-now failed: %v", nowErr)
 		}
 	}
+	started := time.Now()
 	if err = c.station.ClaimSpeech(ctx, e.RequestID); err != nil {
-		aliceButtonDebug("speech: route=%s command=%s claim=failed", route, command)
+		result := "transport"
+		var status claimStatusError
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			result = "timeout"
+		case errors.Is(err, context.Canceled):
+			result = "cancelled"
+		case errors.As(err, &status):
+			result = fmt.Sprintf("http-%d", int(status))
+		}
+		aliceButtonDebug("speech: route=%s command=%s claim=failed result=%s ms=%d", route, command, result, time.Since(started).Milliseconds())
 		return errors.New("speech claim failed")
+	}
+	if c.device.Model == "mango" {
+		aliceButtonDebug("speech: claim=accepted ms=%d", time.Since(started).Milliseconds())
 	}
 	// CANCEL_DIALOG can take hundreds of milliseconds. A new sender may
 	// have taken over, even on the same IP with a different transport.
@@ -696,6 +714,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 	}
 	stale := false
 	if err != nil {
+		c.streetDetach()
 		c.stateFailures++
 		switch {
 		case c.haveState && now.Sub(c.lastStateAt) <= receiverStateCacheLimit:
@@ -721,6 +740,9 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		}
 	} else {
 		c.stateFailures = 0
+	}
+	if !stale {
+		c.streetAttach(s, now)
 	}
 	c.buttonSession.Store(s.Client != "" && s.Available)
 	if !validDB(s.DB) {
@@ -921,7 +943,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		// Give the animator sole ownership once its input is ready. A
 		// framebuffer in cover-only mode follows artwork without PCM; in
 		// spectrum modes it must stay dim until the first audio frame.
-		if state == "playing" && c.spectrum != nil && !c.ledFailed.Load() &&
+		if state == "playing" && c.spectrum != nil &&
 			((useSpectrum && c.spectrum.playing(now)) || (coverOnly && c.spectrum.hasArtwork())) {
 			c.ledPlay.Store(useSpectrum)
 			c.ledSolid.Store(coverOnly)
@@ -932,7 +954,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 		}
 		// Only non-framebuffer rings use artwork as a fallback.
 		c.ledPlay.Store(false)
-		c.ledSolid.Store(!indication && c.spectrum != nil && !c.ledFailed.Load())
+		c.ledSolid.Store(!indication && c.spectrum != nil)
 		if indication {
 			if !c.ledOwned || c.ledState != state || !now.Before(c.ledRefreshAt) {
 				// Drain any frame already past the animator's final gate check
@@ -988,6 +1010,7 @@ func (c *sharedController) tick(ctx context.Context, now time.Time) (retErr erro
 func (c *sharedController) receiverLost(ctx context.Context, now time.Time) error {
 	c.playbackLock.release()
 	c.preview.gate(now, false, "receiver unavailable")
+	c.streetDetach()
 	c.buttonSession.Store(false)
 	c.haveState, c.active, c.audioActive = false, false, false
 	c.client, c.lastState = "", receiverState{}

@@ -89,14 +89,14 @@
         4
       ],
       "dbus_export": true,
-      "mango_guard": true,
+      "mango_guard": false,
       "config": {
         "voice": true,
-        "native_volume": false,
+        "native_volume": true,
         "ducking": true,
         "leds": true,
         "led_level": 200,
-        "native_player": false,
+        "native_player": true,
         "alice_button": false,
         "spectrum": true,
         "spectrum_brightness": 1.0,

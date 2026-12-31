@@ -141,3 +141,32 @@ diff --git a/dbus/dbus-service.c b/dbus/dbus-service.c
  #endif
    shairport_sync_complete_get_control_status(skeleton, invocation, 1, available, client);
    return TRUE;
+diff --git a/player.c b/player.c
+--- a/player.c
++++ b/player.c
+@@ -1521,4 +1521,5 @@
+     conn->flush_requested = 0;
+     conn->flush_rtp_timestamp = 0;
++    conn->flush_output_flushed = 0;
+     pthread_mutex_unlock(&conn->flush_mutex);
+   }
+@@ -2323,6 +2324,8 @@
+                   "%u, ab_write: %u",
+                   conn->flush_rtp_timestamp, conn->ab_synced, conn->ab_read, conn->ab_write);
+-            conn->flush_requested = 0; // remove the request
+-            // leave flush request pending and don't do a buffer flush, because there isn't one
++            // The output may still be playing even when the network queue
++            // is empty. Restart timing on the next packet of a drained stream.
++            flush_needed = conn->ab_synced;
++            drop_request = 1;
+           }
+         }
+@@ -5469,4 +5472,8 @@
+   debug(3, "do_flush: flush to %u.", timestamp);
+   pthread_mutex_lock(&conn->flush_mutex);
++  // RECORD can leave a completed flush behind with an empty jitter buffer.
++  // Each new RTSP request needs its own backend flush. The player still
++  // issues it only once while waiting for the requested RTP boundary.
++  conn->flush_output_flushed = 0;
+   conn->flush_requested = 1;
+   conn->flush_rtp_timestamp = timestamp; // flush all packets up to, but not including, this one.

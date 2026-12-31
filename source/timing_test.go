@@ -29,7 +29,7 @@ func TestTimingModesAcrossProfiles(t *testing.T) {
 		model := strings.Join(p.models, ",")
 		fast := "-1.7"
 		if model == "mango" {
-			fast = "-1.5"
+			fast = "-1.1"
 		}
 		if !strings.Contains(receiverConfig(p), "audio_backend_latency_offset_in_seconds = "+fast+";") {
 			t.Fatalf("default profile %s: expected %s", model, fast)

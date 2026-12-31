@@ -111,6 +111,12 @@ func ownAddress(host string) bool {
 func (a *yamAPI) request(method, path string, payload interface{}, dest interface{}) error {
 	return a.requestContext(context.Background(), method, path, payload, dest)
 }
+
+// Do not retain response bodies for speech operations.
+type claimStatusError int
+
+func (e claimStatusError) Error() string { return fmt.Sprintf("speech claim HTTP %d", int(e)) }
+
 func (a *yamAPI) requestContext(ctx context.Context, method, path string, payload interface{}, dest interface{}) error {
 	var body io.Reader
 	if payload != nil {
@@ -138,6 +144,10 @@ func (a *yamAPI) requestContext(ctx context.Context, method, path string, payloa
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if path == "/command/cancel" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			return claimStatusError(res.StatusCode)
+		}
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 300))
 		return fmt.Errorf("YAM %s HTTP %d: %s", path, res.StatusCode, string(b))
 	}

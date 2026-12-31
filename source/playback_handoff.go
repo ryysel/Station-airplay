@@ -64,7 +64,11 @@ func (c *sharedController) playbackHandoff(ctx context.Context, s receiverState,
 		c.playbackPausedNative = true
 		return lockErr // The button or voice transport already sent the explicit pause.
 	}
+	started := time.Now()
 	err := c.native.Pause(ctx)
+	if c.device.Model == "mango" {
+		aliceButtonDebug("native: playback pause submitted=%t ms=%d", err == nil, time.Since(started).Milliseconds())
+	}
 	c.native.Stop() // Release the CLI, even if the request timed out. Never resume playback.
 	if err != nil {
 		c.playbackRetryAt = now.Add(3 * time.Second)

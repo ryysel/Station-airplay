@@ -122,7 +122,7 @@ func withControlStatus(s receiverState, version uint32, modern bool, client stri
 
 func (r *dbusReceiver) Command(ctx context.Context, command string) error {
 	switch command {
-	case "Pause", "Play", "Next", "Previous":
+	case "Pause", "Play", "Next", "Previous", "PlayPause":
 	default:
 		return errors.New("unsupported remote method")
 	}
@@ -144,6 +144,7 @@ func (r *dbusReceiver) Gain(ctx context.Context, percent, lease uint32) error {
 }
 
 type yamControlStation struct {
+	model  string
 	api    *yamAPI
 	volume volumeControl
 }
@@ -167,7 +168,17 @@ func (s yamControlStation) Off(ctx context.Context) error {
 	return s.api.requestContext(ctx, "POST", "/led/off", map[string]any{}, nil)
 }
 func (s yamControlStation) ClaimSpeech(ctx context.Context, id string) error {
-	return s.api.requestContext(ctx, "POST", "/command/cancel", map[string]any{"request_id": id}, nil)
+	api := *s.api
+	if s.model == "mango" && api.slowClient != nil {
+		// Luna validates the one-shot claim before waiting on Quasar.
+		// Allow time for the response, within the original control deadline.
+		// Never replay the claim or send a command without confirmation.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 2400*time.Millisecond)
+		defer cancel()
+		api.client = api.slowClient
+	}
+	return api.requestContext(ctx, "POST", "/command/cancel", map[string]any{"request_id": id}, nil)
 }
 
 func serveControls(ctx context.Context, bus string, api *yamAPI, d yamDevice, cfg controlsConfig) error {
@@ -213,7 +224,7 @@ func serveControlsUI(ctx context.Context, bus string, api *yamAPI, d yamDevice, 
 	if err != nil {
 		return err
 	}
-	station := controlStation(yamControlStation{api: api, volume: volume})
+	station := controlStation(yamControlStation{api: api, volume: volume, model: d.Model})
 	ledCount := supportedLEDCount(d)
 	if orionDevice(d) {
 		cfg.LEDs = false
@@ -245,6 +256,11 @@ func serveControlsUI(ctx context.Context, bus string, api *yamAPI, d yamDevice, 
 	c.playbackLock = &playbackLock{path: "/run/station-airplay/playback.lock", externalDisplay: d.Model == "yandexstation_2" && !cfg.LEDs}
 	defer c.playbackLock.release()
 	c.device = d
+	if d.Model == "mango" {
+		// Native observations are on a five-percent grid. Match that grid
+		// on phone writes as well, including the zero/mute endpoint.
+		c.volumeStep = 5
+	}
 	c.preview = &ledPreview{}
 	previewCtx, stopPreview := context.WithCancel(ctx)
 	previewDone := make(chan struct{})
@@ -403,6 +419,11 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 			lastError = time.Now()
 		}
 	}
+	var streetEvents chan streetClick
+	if cfg.streetButton && c.device.Model == "mango" && c.native != nil {
+		streetEvents = make(chan streetClick, 1)
+		go c.watchStreet(ctx, api, streetEvents)
+	}
 	interval := controlsTickInterval(c.device)
 	next := time.NewTimer(interval)
 	defer next.Stop()
@@ -425,6 +446,10 @@ func runControlLoop(ctx context.Context, c *sharedController, api *yamAPI, cfg c
 				close(delivery.handled)
 			}
 			report(err)
+		case press := <-streetEvents:
+			step, done := context.WithTimeout(ctx, 1500*time.Millisecond)
+			report(c.streetPress(step, press, time.Now()))
+			done()
 		case <-buttonEvents:
 			step, done := context.WithTimeout(ctx, 4*time.Second)
 			report(c.button(step, time.Now()))
@@ -552,12 +577,14 @@ func controlsVolume(ctx context.Context, api *yamAPI, d yamDevice, cfg controlsC
 }
 func controlsPreflight(ctx context.Context, api *yamAPI, d yamDevice, cfg *controlsConfig) error {
 	var caps struct {
-		Version      int  `json:"version"`
-		Speech       bool `json:"speech"`
-		LED          bool `json:"led"`
-		Commands     bool `json:"commands"`
-		NativePlayer bool `json:"native_player"`
-		AliceButton  bool `json:"alice_button"`
+		Version        int  `json:"version"`
+		Speech         bool `json:"speech"`
+		LED            bool `json:"led"`
+		Commands       bool `json:"commands"`
+		NativePlayer   bool `json:"native_player"`
+		AliceButton    bool `json:"alice_button"`
+		StreetButton   bool `json:"play_pause_button"`
+		StreetFiltered bool `json:"play_pause_filtered"`
 	}
 	needsSpeech := cfg.Voice || cfg.Ducking || cfg.LEDs
 	if needsSpeech || cfg.NativePlayer {
@@ -580,6 +607,11 @@ func controlsPreflight(ctx context.Context, api *yamAPI, d yamDevice, cfg *contr
 			cfg.NativePlayer = false
 			fmt.Println("shared controls: native player disabled: stock Quasar CLI not found")
 		}
+	}
+	cfg.streetButton = d.Model == "mango" && caps.StreetButton && cfg.NativePlayer && caps.NativePlayer
+	if d.Model == "mango" && cfg.NativePlayer {
+		cfg.streetFiltered = cfg.streetButton && caps.StreetFiltered
+		fmt.Printf("street: play/pause button enabled=%t filtered=%t\n", cfg.streetButton, cfg.streetFiltered)
 	}
 	if cfg.AliceButton {
 		if !cfg.NativePlayer {
