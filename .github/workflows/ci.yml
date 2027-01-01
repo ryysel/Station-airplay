@@ -55,7 +55,11 @@ jobs:
       - name: Build both supervisor targets
         working-directory: source
         run: |
-          GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags='-s -w' -o ../bin/station-airplay .
+          # The checked-in UPX file retains the Go build ID. Always link
+          # a fresh ELF for version verification before packing it once.
+          supervisor=$(mktemp "$RUNNER_TEMP/station-airplay.XXXXXXXX")
+          GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$supervisor" .
+          install -m 755 "$supervisor" ../bin/station-airplay
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags='-s -w' -o /tmp/station-airplay-aarch64 .
       - name: Verify supervisor version string
         run: |

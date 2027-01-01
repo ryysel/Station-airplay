@@ -27,13 +27,17 @@ func TestTimingConfigValidation(t *testing.T) {
 func TestTimingModesAcrossProfiles(t *testing.T) {
 	for _, p := range profiles {
 		model := strings.Join(p.models, ",")
-		if !strings.Contains(receiverConfig(p), "audio_backend_latency_offset_in_seconds = -1.7;") {
-			t.Fatalf("default profile %s does not retain -1.7", model)
+		fast := "-1.7"
+		if model == "mango" {
+			fast = "-1.1"
+		}
+		if !strings.Contains(receiverConfig(p), "audio_backend_latency_offset_in_seconds = "+fast+";") {
+			t.Fatalf("default profile %s: expected %s", model, fast)
 		}
 		for _, tc := range []struct {
 			mode   string
 			offset string
-		}{{"", "-1.7"}, {timingSynchronized, "0.0"}, {timingFastAudio, "-1.7"}} {
+		}{{"", fast}, {timingSynchronized, "0.0"}, {timingFastAudio, fast}} {
 			cfg := &controlsConfig{TimingMode: tc.mode}
 			for _, conf := range []string{
 				receiverControlConfig(p, cfg),

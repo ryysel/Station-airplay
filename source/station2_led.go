@@ -34,9 +34,17 @@ const (
 	station2CalmShare = 30 // percent of led_level for the steady fill
 )
 
+// The Station 2 LED framebuffer only reaches the LEDs on a write() or pwrite()
+// syscall, and a frame that is written once does not stay lit: the hardware
+// blanks a static image after a few seconds. Lava updates at 60 Hz and masks
+// this; solid artwork fills and the calm paused frame must be re-pushed while
+// the animator is parked.
+const station2FrameRefresh = 250 * time.Millisecond
+
 type framebufferLED struct {
 	mu            sync.Mutex
 	file          *os.File
+	pixels        []byte
 	bytesPerPixel int
 	lastFrame     []byte
 	pid, tid      int
@@ -47,6 +55,10 @@ type framebufferLED struct {
 	preview bool
 	// attach is a test hook. Production always uses attachAnimator.
 	attach func() error
+	// keepaliveStop is non-nil while the periodic frame refresh runs. It is
+	// protected by mu; the goroutine only rewrites lastFrame after a successful
+	// write while the LED animator is still parked.
+	keepaliveStop chan struct{}
 }
 
 type traceLease struct {
@@ -142,7 +154,43 @@ func (f *framebufferLED) ensureLocked() error {
 	if err := f.attach(); err != nil {
 		return errFramebufferBusy
 	}
+	f.startKeepaliveLocked()
 	return nil
+}
+
+// startKeepaliveLocked re-pushes the current frame so a static artwork fill or
+// the paused calm frame does not go dark. Caller holds f.mu.
+func (f *framebufferLED) startKeepaliveLocked() {
+	if f.keepaliveStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	f.keepaliveStop = stop
+	go func() {
+		ticker := time.NewTicker(station2FrameRefresh)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				f.mu.Lock()
+				if f.keepaliveStop == stop && f.tid != 0 && f.file != nil && len(f.lastFrame) > 0 {
+					_, _ = f.file.WriteAt(f.lastFrame, 0)
+				}
+				f.mu.Unlock()
+			}
+		}
+	}()
+}
+
+// stopKeepaliveLocked asks the refresh goroutine to exit; it may finish its
+// current write, so callers stop it while holding f.mu but never wait on f.mu.
+func (f *framebufferLED) stopKeepaliveLocked() {
+	if f.keepaliveStop != nil {
+		close(f.keepaliveStop)
+		f.keepaliveStop = nil
+	}
 }
 
 // attachAnimator freezes only the platformd LED thread. SIGSTOP would stop the
@@ -173,6 +221,7 @@ func (f *framebufferLED) attachAnimator() error {
 // detachAnimator resumes the station's own indication. It never paints black:
 // the firmware repaints its idle frame as soon as it is released.
 func (f *framebufferLED) detachAnimator() error {
+	f.stopKeepaliveLocked()
 	if f.tid == 0 {
 		return nil
 	}
@@ -284,18 +333,28 @@ func station2CalmFrame(level uint8) []byte {
 }
 
 func station2FrameFromColors(colors []string) ([]byte, error) {
-	if len(colors) != station2LEDs {
-		return nil, fmt.Errorf("Station 2 needs %d LED colours, got %d", station2LEDs, len(colors))
-	}
-	frame := make([]byte, 0, station2LEDs*3)
-	for _, color := range colors {
-		r, g, b, err := parseStation2Color(color)
-		if err != nil {
-			return nil, err
-		}
-		frame = append(frame, r, g, b)
+	frame := make([]byte, station2LEDs*3)
+	if err := station2FrameInto(frame, colors); err != nil {
+		return nil, err
 	}
 	return frame, nil
+}
+
+func station2FrameInto(frame []byte, colors []string) error {
+	if len(colors) != station2LEDs {
+		return fmt.Errorf("Station 2 needs %d LED colours, got %d", station2LEDs, len(colors))
+	}
+	if len(frame) != station2LEDs*3 {
+		return fmt.Errorf("unexpected Station 2 LED frame length %d", len(frame))
+	}
+	for i, color := range colors {
+		r, g, b, err := parseStation2Color(color)
+		if err != nil {
+			return err
+		}
+		frame[i*3], frame[i*3+1], frame[i*3+2] = r, g, b
+	}
+	return nil
 }
 
 func parseStation2Color(value string) (byte, byte, byte, error) {
@@ -313,17 +372,24 @@ func (f *framebufferLED) encodeRGB(frame []byte) ([]byte, error) {
 	if len(frame) != station2LEDs*3 {
 		return nil, fmt.Errorf("unexpected Station 2 LED frame length %d", len(frame))
 	}
-	pixels := make([]byte, 0, station2LEDs*f.bytesPerPixel)
-	for i := 0; i < len(frame); i += 3 {
-		r, g, b := frame[i], frame[i+1], frame[i+2]
-		if f.bytesPerPixel == 4 {
+	step := f.bytesPerPixel
+	if step != 3 && step != 4 {
+		return nil, fmt.Errorf("unsupported Station 2 pixel size %d", step)
+	}
+	need := station2LEDs * step
+	if cap(f.pixels) < need {
+		f.pixels = make([]byte, need)
+	}
+	pixels := f.pixels[:need]
+	for i := 0; i < station2LEDs; i++ {
+		src, dst := i*3, i*step
+		pixels[dst], pixels[dst+1], pixels[dst+2] = frame[src], frame[src+1], frame[src+2]
+		if step == 4 {
 			// The LED panel is 84 RGBW dies plus the logo row: the FPGA takes
 			// the four pixel bytes as R, G, B, W, not as little-endian XRGB.
 			// Writing 0xff into the fourth byte lit the white die at full
 			// power and washed every colour out; the stock animator keeps it 0.
-			pixels = append(pixels, r, g, b, 0x00)
-		} else {
-			pixels = append(pixels, r, g, b)
+			pixels[dst+3] = 0x00
 		}
 	}
 	return pixels, nil
@@ -347,7 +413,7 @@ func (f *framebufferLED) writeLocked(frame []byte) error {
 	if n != len(pixels) {
 		return io.ErrShortWrite
 	}
-	f.lastFrame = pixels
+	f.lastFrame = append(f.lastFrame[:0], pixels...)
 	return nil
 }
 
@@ -374,8 +440,8 @@ func (f *framebufferLED) Show(_ context.Context, state string, level uint8) erro
 // Colors paints one colour per LED. The spectrum tap owns this path at 10 Hz
 // while a track is playing.
 func (f *framebufferLED) Colors(_ context.Context, colors []string) error {
-	frame, err := station2FrameFromColors(colors)
-	if err != nil {
+	var frame [station2LEDs * 3]byte
+	if err := station2FrameInto(frame[:], colors); err != nil {
 		return err
 	}
 	f.mu.Lock()
@@ -386,7 +452,7 @@ func (f *framebufferLED) Colors(_ context.Context, colors []string) error {
 	if err := f.ensureLocked(); err != nil {
 		return err
 	}
-	return f.writeLocked(frame)
+	return f.writeLocked(frame[:])
 }
 
 // Preview paints a static frame for the calibration panel. The preview owns
@@ -470,15 +536,36 @@ func watchStation2Preview(ctx context.Context, fb *framebufferLED, path string) 
 	}
 }
 
-// Release detaches the LED thread; the station immediately repaints its own
-// indication. It is deliberately not a black frame.
-func (f *framebufferLED) Release(_ context.Context) error {
+// Release checks for a parked last frame at the end of playback.
+func (f *framebufferLED) Release(_ context.Context) error { return f.release(true) }
+
+func (f *framebufferLED) release(clearStale bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.preview {
 		return nil
 	}
-	return f.detachAnimator()
+	if !clearStale || f.tid == 0 {
+		return f.detachAnimator()
+	}
+	stale := append([]byte(nil), f.lastFrame...)
+	if err := f.detachAnimator(); err != nil {
+		return err
+	}
+	// Normally maind repaints its own frame as soon as led-animator resumes.
+	// On Station 2 its idle state may stay parked in futex_wait instead, leaving
+	// the last AirPlay frame (for example blue lava) on the panel. Check for a
+	// firmware repaint briefly and only clear the stale frame if none arrived.
+	if len(stale) > 0 && f.file != nil {
+		time.Sleep(120 * time.Millisecond)
+		current := make([]byte, len(stale))
+		if n, err := f.file.ReadAt(current, 0); err == nil && n == len(current) && bytes.Equal(current, stale) {
+			err := f.writeLocked(make([]byte, station2LEDs*3))
+			f.lastFrame = nil // Firmware owns the panel again.
+			return err
+		}
+	}
+	return nil
 }
 
 func (f *framebufferLED) Off(ctx context.Context) error { return f.Release(ctx) }
@@ -520,3 +607,7 @@ func (s framebufferStation) Colors(ctx context.Context, colors []string) error {
 func (s framebufferStation) Off(ctx context.Context) error { return s.fb.Release(ctx) }
 
 func (s framebufferStation) Release(ctx context.Context) error { return s.fb.Release(ctx) }
+
+// Alice owns the next frame. Detach immediately, without delaying ducking
+// or writing over the speech overlay while a command is waiting.
+func (s framebufferStation) ReleaseForSpeech() error { return s.fb.release(false) }

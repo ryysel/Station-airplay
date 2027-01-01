@@ -37,10 +37,6 @@ func (s *scriptedVolume) SetVolume(_ context.Context, pct int) (float64, error) 
 }
 
 func TestResilientVolumeFallsBackWhileLunaFailsAndRecovers(t *testing.T) {
-	previous := lunaVolumeRetryAfter
-	lunaVolumeRetryAfter = time.Millisecond
-	defer func() { lunaVolumeRetryAfter = previous }()
-
 	luna := &scriptedVolume{get: 77, getErr: errors.New("not ready"), setErr: errors.New("not ready")}
 	mixer := &scriptedVolume{get: 40}
 	owner := &resilientVolume{luna: luna, fallback: mixer}
@@ -51,6 +47,9 @@ func TestResilientVolumeFallsBackWhileLunaFailsAndRecovers(t *testing.T) {
 	if got, err := owner.GetVolume(context.Background()); err != nil || got != 40 {
 		t.Fatalf("fallback read: %v, %v", got, err)
 	}
+	if !owner.coolingDown() {
+		t.Fatal("missing Luna retry cooldown")
+	}
 	if got, err := owner.SetVolume(context.Background(), 55); err != nil || got != 55 {
 		t.Fatalf("fallback write: %v, %v", got, err)
 	}
@@ -58,9 +57,9 @@ func TestResilientVolumeFallsBackWhileLunaFailsAndRecovers(t *testing.T) {
 		t.Fatalf("mixer writes: %d", mixer.sets)
 	}
 
-	// After the cooldown the same object must try Luna again, not stay on ALSA
-	// for the rest of the boot.
-	time.Sleep(3 * time.Millisecond)
+	// Expire this instance's cooldown explicitly. A 1 ms global timeout
+	// could elapse between the fallback read and write on a busy runner.
+	owner.downUntil = time.Now().Add(-time.Second)
 	luna.getErr, luna.setErr = nil, nil
 	if got, err := owner.GetVolume(context.Background()); err != nil || got != 77 {
 		t.Fatalf("Luna recovery read: %v, %v", got, err)

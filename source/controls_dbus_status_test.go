@@ -23,6 +23,12 @@ func (s *mockStatusService) GetControlStatus() (uint32, bool, string, *dbus.Erro
 	return 1, s.modern, s.client, nil
 }
 
+type busyStatusService struct{}
+
+func (*busyStatusService) GetControlStatus() (uint32, bool, string, *dbus.Error) {
+	return 0, false, "", dbus.NewError(receiverBusName+".Busy", []any{"try again"})
+}
+
 func TestModernStatusRequiresLiveExactClient(t *testing.T) {
 	daemon, e := exec.LookPath("dbus-daemon")
 	if e != nil {
@@ -81,6 +87,24 @@ func TestModernStatusRequiresLiveExactClient(t *testing.T) {
 		if test.connected && state.Client != test.client {
 			t.Fatal("retained classic client overrode the principal event connection")
 		}
+	}
+	if e = server.Export(&busyStatusService{}, path, receiverBusName); e != nil {
+		t.Fatal(e)
+	}
+	busy, err := openReceiver(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer busy.conn.Close()
+	if _, err = busy.State(context.Background()); err == nil || busy.statusFailures != 0 {
+		t.Fatal("busy lock reported as a disconnect or a timed-out method", err)
+	}
+	if e = server.Export(&mockStatusService{false, "192.0.2.7"}, path, receiverBusName); e != nil {
+		t.Fatal(e)
+	}
+	classic, err := busy.State(context.Background())
+	if err != nil || !classic.Classic || classic.Available || classic.Client != "192.0.2.7" {
+		t.Fatal("classic retry", classic, err)
 	}
 	// Attaching an output precedes audio and classic Client publication.
 	properties.SetMust(receiverBusName, "Active", false)

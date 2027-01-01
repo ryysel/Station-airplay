@@ -40,10 +40,16 @@ func TestIndicationClearsWhenSenderLeaves(t *testing.T) {
 	ctx, now := context.Background(), time.Now()
 	_ = c.tick(ctx, now)
 	r.s.Active = false
-	_ = c.speech(ctx, speechEvent{Phase: "recognition", RequestID: "1", Final: true, Transcript: "стоп"}, now)
+	if err := c.speech(ctx, speechEvent{Phase: "recognition", RequestID: "1", Final: true, Transcript: "стоп"}, now); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.commands) != 1 || r.commands[0] != "Pause" || c.pausedUntil.IsZero() {
+		t.Fatal("lost pause while Classic was still controllable")
+	}
+	before := len(s.frames)
 	_ = c.speech(ctx, speechEvent{Phase: "idle"}, now)
 	_ = c.tick(ctx, now.Add(time.Second))
-	if len(s.frames) == 0 {
+	if len(s.frames) <= before {
 		t.Fatal("indication not shown during the paused session")
 	}
 	r.s.Available = false

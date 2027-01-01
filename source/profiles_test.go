@@ -9,6 +9,28 @@ import (
 	"time"
 )
 
+func TestSharedKernelProfiles(t *testing.T) {
+	for _, p := range append(append([]stationProfile{}, profiles...), plumSharedProfile) {
+		if !supportsSharedKernel(p, "aarch64") {
+			t.Errorf("%s lost AArch64 support", p.name)
+		}
+		for _, arch := range []string{"", "armv6l", "armv7l", "armv8l", "x86_64"} {
+			want := arch == "armv7l" && p.name == mangoProfile.name
+			if supportsSharedKernel(p, arch) != want {
+				t.Errorf("%s: wrong support for %q, want %v", p.name, arch, want)
+			}
+		}
+	}
+	p, ok := profileForDevice(yamDevice{Model: "mango"}, true)
+	if !ok || !supportsSharedKernel(p, "armv7l") {
+		t.Fatal("ARMv7 Street cannot start the packaged shared receiver")
+	}
+	p.receiverABI = "aarch64"
+	if supportsSharedKernel(p, "armv7l") {
+		t.Fatal("a 64-bit receiver must not run on an ARMv7 kernel")
+	}
+}
+
 func TestDaemonDeathCancelsService(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

@@ -7,4 +7,5 @@
 *.patch text eol=lf
 *.patch whitespace=-blank-at-eol,-blank-at-eof
 third_party/licenses/* -text -whitespace
+LICENSES/controls-runtime/armhf/*.copyright -text -whitespace
 .gitattributes text eol=lf

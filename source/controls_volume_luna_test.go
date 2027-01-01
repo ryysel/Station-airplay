@@ -99,6 +99,27 @@ func TestLunaVolumeReadWriteAndReadback(t *testing.T) {
 	}
 }
 
+func TestLunaDirectMasterOnlyForStation2(t *testing.T) {
+	host, _, _ := lunaVolumeHost(t, 50)
+	api := lunaVolumeAPI(t, host)
+	v, err := controlsVolume(context.Background(), api, yamDevice{Model: "yandexstation_2"}, controlsConfig{NativeVolume: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, ok := v.(*lunaControlVolume)
+	if !ok || !lv.directMaster {
+		t.Fatalf("Station 2 lost the verified direct Master path: %T", v)
+	}
+	v, err = controlsVolume(context.Background(), api, yamDevice{Model: "yandexmini_2"}, controlsConfig{NativeVolume: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lv, ok = v.(*lunaControlVolume)
+	if !ok || lv.directMaster {
+		t.Fatalf("direct Master was enabled outside Station 2: %T", v)
+	}
+}
+
 func TestLunaVolumeDoesNotHideCoarseReadbackMismatch(t *testing.T) {
 	current := 20
 	host := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -120,7 +141,7 @@ func TestLunaVolumeDoesNotHideCoarseReadbackMismatch(t *testing.T) {
 		}
 	}))
 	defer host.Close()
-	v, err := newLunaControlVolume(lunaVolumeAPI(t, host))
+	v, err := newLunaControlVolume(lunaVolumeAPI(t, host), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +163,7 @@ func TestLunaVolumeRejectsMismatchedReadback(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]int{"percent": 10})
 	}))
 	defer host.Close()
-	v, err := newLunaControlVolume(lunaVolumeAPI(t, host))
+	v, err := newLunaControlVolume(lunaVolumeAPI(t, host), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +181,7 @@ func TestLunaVolumeAcceptsAlsaQuantisation(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]int{"percent": 68})
 	}))
 	defer host.Close()
-	v, err := newLunaControlVolume(lunaVolumeAPI(t, host))
+	v, err := newLunaControlVolume(lunaVolumeAPI(t, host), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -174,7 +195,7 @@ func TestLunaVolumePreflightFailsClosed(t *testing.T) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer host.Close()
-	v, err := newLunaControlVolume(lunaVolumeAPI(t, host))
+	v, err := newLunaControlVolume(lunaVolumeAPI(t, host), false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +216,7 @@ func TestLunaVolumeRejectsNonInvocationURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = newLunaControlVolume(api); err == nil {
+	if _, err = newLunaControlVolume(api, false); err == nil {
 		t.Fatal("server root without an invocation path accepted")
 	}
 }

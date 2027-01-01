@@ -6,7 +6,8 @@
 
 | Компонент | Версия | Источник |
 |---|---|---|
-| Shairport Sync | 5.6.2 | [Тег upstream](https://github.com/mikebrady/shairport-sync/tree/5.6.2) |
+| Shairport Sync ARMhf | 5.6.3 | [Тег upstream](https://github.com/mikebrady/shairport-sync/tree/5.6.3) |
+| Shairport Sync AArch64 | 5.6.2 | [Тег upstream](https://github.com/mikebrady/shairport-sync/tree/5.6.2) |
 | NQPTP | 1.2.9 | [Тег upstream](https://github.com/mikebrady/nqptp/tree/1.2.9) |
 | FFmpeg | 7.1.3 | [Исходный архив](https://ffmpeg.org/releases/ffmpeg-7.1.3.tar.xz) |
 | Mbed TLS | 3.6.7 | [Релиз upstream](https://github.com/Mbed-TLS/mbedtls/releases/tag/mbedtls-3.6.7) |
@@ -14,7 +15,7 @@
 
 Лицензии: Shairport Sync — GPL-3.0, NQPTP — GPL-2.0, выбранные компоненты FFmpeg — LGPL-2.1+, Mbed TLS — Apache-2.0 или GPL-2.0+, D-Bus — GPL-2.0+ или AFL-2.1. Сохраняйте конкретные notices из `licenses/` и `LICENSES/`; одинаковые тексты для разных архитектур хранятся в одном экземпляре.
 
-[airplay2-build.json](airplay2-build.json) фиксирует dev-пакеты базовой сборки; [controls-runtime-build.json](controls-runtime-build.json) — входы control-enabled receiver. [SHA256SUMS.json](SHA256SUMS.json) фиксирует хеши бинарников, библиотек, notices и исходных архивов. Команды и патчи: [BUILD.md](../source/BUILD.md), `scripts/` и `support/`.
+[airplay2-build.json](airplay2-build.json) фиксирует dev-пакеты базовой сборки; [controls-armhf.json](controls-armhf.json) — входы текущего ARMhf-приёмника. [controls-runtime-build.json](controls-runtime-build.json) относится к прежней сборке 5.6.2. [SHA256SUMS.json](SHA256SUMS.json) фиксирует хеши бинарников, библиотек, notices и исходных архивов. Команды и патчи: [BUILD.md](../source/BUILD.md), `scripts/` и `support/`.
 
 ## Состав и ограничения
 
@@ -31,8 +32,8 @@ UPX 5.2.1 сжимает Go-супервизор и — только в архи
 
 ## Приёмник с shared-управлением
 
-ARMhf receiver использует Shairport Sync 5.6.2 с патчами HomePod, Mbed TLS, shared-controls, DACP/IPv4 и preplay event channel из `support/`. `scripts/build-controls-runtime.sh` включает D-Bus-интерфейс и собирает его отдельно от базового receiver.
+ARMhf receiver использует Shairport Sync 5.6.3 с патчами HomePod, Mbed TLS, shared-controls, DACP/IPv4, preplay event channel и dbus-main-loop из `support/`. `scripts/build-controls-runtime.sh` включает D-Bus-интерфейс и собирает его отдельно от базового receiver.
 
-Дополнительные ARMhf-библиотеки avahi-client, blkid, config, mount, pcre2-8, popt, selinux, sodium и uuid происходят из проверенного Debian-набора, совместимого с прежним Avahi; `libplist-2.0.so.3` заменён на сборку bullseye (символы glibc ≤2.4). Их notices находятся в `LICENSES/controls-runtime`. `collect-runtime.py` переносит только недостающие публичные ELF-зависимости. `matching-resolver.py` относится к прежней схеме с пакетной libc и в 2.1.5 не используется.
+Дополнительные ARMhf-библиотеки avahi-client, config, popt, sodium и uuid происходят из проверенного Debian-набора, совместимого с прежним Avahi; `libplist-2.0.so.3` заменён на сборку bullseye (символы glibc ≤2.4). Их notices находятся в `LICENSES/controls-runtime`. `collect-runtime.py` переносит только недостающие публичные ELF-зависимости. `matching-resolver.py` относится к прежней схеме с пакетной libc и в 2.1.5 не используется.
 
 Историческая сборка использовала кешированный Debian-образ. Полная чистая пересборка, закрепление исходников всех зависимостей и комплект для перелинковки остаются отдельными проверками перед бинарной публикацией. AArch64 shared-controls не квалифицированы. Не считайте наличие проверочных записей в JSON доказательством аппаратной приёмки нового runtime.

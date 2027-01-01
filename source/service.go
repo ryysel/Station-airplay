@@ -111,6 +111,12 @@ func ownAddress(host string) bool {
 func (a *yamAPI) request(method, path string, payload interface{}, dest interface{}) error {
 	return a.requestContext(context.Background(), method, path, payload, dest)
 }
+
+// Do not retain response bodies for speech operations.
+type claimStatusError int
+
+func (e claimStatusError) Error() string { return fmt.Sprintf("speech claim HTTP %d", int(e)) }
+
 func (a *yamAPI) requestContext(ctx context.Context, method, path string, payload interface{}, dest interface{}) error {
 	var body io.Reader
 	if payload != nil {
@@ -138,6 +144,10 @@ func (a *yamAPI) requestContext(ctx context.Context, method, path string, payloa
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if path == "/command/cancel" {
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
+			return claimStatusError(res.StatusCode)
+		}
 		b, _ := io.ReadAll(io.LimitReader(res.Body, 300))
 		return fmt.Errorf("YAM %s HTTP %d: %s", path, res.StatusCode, string(b))
 	}
@@ -246,10 +256,8 @@ var (
 	// Shared audio-only profiles: no clock/RGB requirements, Alice stays running.
 	mini2Profile      = stationProfile{name: "Yandex Mini 2 AirPlay", models: []string{"yandexmini_2"}, pcm: "default", quasarCoexist: true, mdnsHostPrefix: "yandexmini-2", receiverABI: "armhf", airplayModel: "AudioAccessory5,1"}
 	plumSharedProfile = stationProfile{name: "Yandex Lite 2 AirPlay", models: []string{"yandexplum", "plum"}, pcm: "speakers", quasarCoexist: true, mdnsHostPrefix: "YandexLite-gen2", receiverABI: "armhf", airplayModel: "AudioAccessory5,1"}
-	// Station Street (mango) runs ARMhf userspace with the stock Quasar stack
-	// (q, quasar.cfg, quasar_launcher2). The control bridge is not qualified on
-	// a live unit yet, so the package ships audio-only; if controls are ever
-	// requested the receiver degrades with a logged reason instead of exiting.
+	// Street uses the ARMhf receiver and the default speaker mixer.
+	// Luna reports an RGB ring or just the logo, depending on the revision.
 	mangoProfile = stationProfile{name: "Yandex Station Street AirPlay", models: []string{"mango"}, pcm: "default", quasarCoexist: true, mdnsHostPrefix: "yandex-station-street", receiverABI: "armhf", airplayModel: "AudioAccessory5,1"}
 	profiles     = []stationProfile{mangoProfile, plumProfile, midiProfile, mini2Profile,
 		{name: "Yandex Station 2 AirPlay", models: []string{"yandexstation_2"}, pcm: "plug:dmix_spk", quasarCoexist: true, mdnsHostPrefix: "yandex-station-gen2", receiverABI: "armhf", airplayModel: "AudioAccessory1,1"},

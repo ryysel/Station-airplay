@@ -32,7 +32,7 @@ func TestSyncBudgetHTTPFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	volume, err := newLunaControlVolume(api)
+	volume, err := newLunaControlVolume(api, false)
 	if err != nil {
 		t.Fatal(err)
 	}

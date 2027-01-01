@@ -86,3 +86,84 @@ func TestForeignFramebufferYieldIsNotAnErrorOrBlank(t *testing.T) {
 		t.Fatal("disconnect blanked vendor frame after yield")
 	}
 }
+
+func TestFramebufferSolidArtworkFollowsPlayback(t *testing.T) {
+	c, r, s := testControls()
+	ind := &mockIndicationStation{mockStation: s}
+	c.station = ind
+	c.cfg.NativeVolume = false
+	off := false
+	c.cfg.SpectrumMode, c.cfg.Spectrum = "palette", &off
+	c.spectrum = newSpectrumTap(t.TempDir()) // no PCM analyser in this mode
+	r.s.Connected = true
+	now := time.Now()
+	check := func(step string, solid bool, wantIndication string) {
+		t.Helper()
+		ind.states = nil
+		now = now.Add(4 * time.Second) // include the periodic indication refresh
+		if err := c.tick(context.Background(), now); err != nil {
+			t.Fatal(err)
+		}
+		if c.ledPlay.Load() || c.ledSolid.Load() != solid {
+			t.Fatalf("%s: play=%t solid=%t", step, c.ledPlay.Load(), c.ledSolid.Load())
+		}
+		if wantIndication == "" {
+			if len(ind.states) != 0 {
+				t.Fatalf("%s: painted over artwork: %v", step, ind.states)
+			}
+		} else if len(ind.states) != 1 || ind.states[0] != wantIndication {
+			t.Fatalf("%s: indication %v, want %s", step, ind.states, wantIndication)
+		}
+	}
+	check("waiting for cover", false, "playing")
+	c.spectrum.coverColor, c.spectrum.haveCoverColor = [3]float64{1, 0, 0}, true
+	check("cover arrived", true, "")
+	check("steady playback", true, "")
+	r.s.PlayerState = "Paused" // Active can lag the sender
+	check("sender paused", false, "paused")
+	r.s.PlayerState = "Stopped"
+	check("sender stopped", false, "paused")
+	r.s.PlayerState, r.s.Active = "", false
+	check("connected without audio", false, "paused")
+	r.s.Active = true
+	check("resumed", true, "")
+	c.pausedUntil = now.Add(time.Minute)
+	check("local pause", false, "paused")
+}
+
+func TestFramebufferSpectrumWaitsForAudio(t *testing.T) {
+	for _, mode := range []string{"palette", "lava", "eq"} {
+		t.Run(mode, func(t *testing.T) {
+			c, r, s := testControls()
+			ind := &mockIndicationStation{mockStation: s}
+			c.station = ind
+			c.cfg.NativeVolume = false
+			pcm := mode == "palette" // lava and eq force PCM even with the checkbox off
+			c.cfg.SpectrumMode, c.cfg.Spectrum = mode, &pcm
+			c.spectrum = newSpectrumTap(t.TempDir())
+			c.spectrum.haveCoverColor = true
+			r.s.Connected = true
+			ctx, now := context.Background(), time.Now()
+			if err := c.tick(ctx, now); err != nil {
+				t.Fatal(err)
+			}
+			if c.ledPlay.Load() || c.ledSolid.Load() || len(ind.states) != 1 {
+				t.Fatal("cover flashed before PCM")
+			}
+			c.spectrum.state.status = "playing"
+			if err := c.tick(ctx, now.Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if !c.ledPlay.Load() || c.ledSolid.Load() || len(ind.states) != 1 {
+				t.Fatal("spectrum did not take over")
+			}
+			r.s.Active = false
+			if err := c.tick(ctx, now.Add(2*time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			if c.ledPlay.Load() || c.ledSolid.Load() || len(ind.states) != 2 || ind.states[1] != "paused" {
+				t.Fatal("animator owns paused frame")
+			}
+		})
+	}
+}

@@ -72,8 +72,8 @@ func run(ctx context.Context, sharedAudio bool) error {
 }
 
 // kernelArch reports the machine the kernel runs, not the userspace ABI this
-// binary was built for. Station Street and Light 2 run ARMhf userspace on an
-// AArch64 kernel, so the shared-audio contract must follow uname.
+// binary was built for. ARMhf userspace can run on either kernel, so use
+// uname rather than runtime.GOARCH.
 func kernelArch() string {
 	var u syscall.Utsname
 	if err := syscall.Uname(&u); err != nil {
@@ -87,6 +87,13 @@ func kernelArch() string {
 		b = append(b, byte(c))
 	}
 	return string(b)
+}
+
+func supportsSharedKernel(p stationProfile, arch string) bool {
+	// Some Street firmware reports armv7l. Its receiver and packaged helpers
+	// are all ARMhf. Keep other shared profiles on their existing kernel gate.
+	return arch == "aarch64" || (arch == "armv7l" && p.receiverABI == "armhf" &&
+		len(p.models) == 1 && p.models[0] == "mango")
 }
 
 func runWithControls(ctx context.Context, sharedAudio bool, controls *controlsConfig, controlsPath string) error {
@@ -152,8 +159,8 @@ func runWithControls(ctx context.Context, sharedAudio bool, controls *controlsCo
 			controls = nil
 		}
 	}
-	if kernelArch() != "aarch64" {
-		return errors.New("shared profiles require an AArch64 kernel")
+	if arch := kernelArch(); !supportsSharedKernel(p, arch) {
+		return fmt.Errorf("unsupported kernel %q for %s shared audio (%s)", arch, d.Model, p.receiverABI)
 	}
 	return runSharedControls(ctx, p, api, d, controls)
 }

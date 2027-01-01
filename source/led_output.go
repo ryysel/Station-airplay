@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 )
@@ -9,13 +10,14 @@ import (
 // ledOutput describes successful host API writes, not the physical LED state:
 // Alice, a volume overlay or another host client may subsequently take over.
 type ledOutput struct {
-	mu       sync.Mutex
-	sequence uint64
-	at       time.Time
-	colors   []string
-	bands    [4]float64
-	released bool
-	lastErr  string
+	mu        sync.Mutex
+	sequence  uint64
+	at        time.Time
+	colors    []string
+	bands     [4]float64
+	released  bool
+	uncertain bool
+	lastErr   string
 }
 
 type ledOutputSnapshot struct {
@@ -32,12 +34,24 @@ func (s *ledOutput) record(colors []string, bands [4]float64, released bool, err
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err != nil {
+		// Luna can commit a draw before its HTTP response times out.
+		// Keep the last confirmed snapshot, but still arrange an idle Off.
+		if !released && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			s.uncertain = true
+		}
 		s.lastErr = err.Error()
 		return // A rejected write must not change the last acknowledged frame.
 	}
+	s.uncertain = false
 	s.sequence++
 	s.at, s.bands, s.released, s.lastErr = now, bands, released, ""
 	s.colors = append([]string(nil), colors...)
+}
+
+func (s *ledOutput) held() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.uncertain || s.sequence != 0 && !s.released
 }
 
 func (s *ledOutput) snapshot(now time.Time) ledOutputSnapshot {

@@ -10,9 +10,13 @@ import (
 
 // Full Music observes this POSIX write lock with F_GETLK. The file may
 // outlive the receiver; the kernel releases ownership even after SIGKILL.
+// Full Music treats a whole-file lock (including older releases) as
+// AirPlay owning the display. A one-byte write lock still excludes the
+// whole-file read probe, but explicitly leaves the Station 2 display free.
 type playbackLock struct {
-	path string
-	file *os.File
+	externalDisplay bool
+	path            string
+	file            *os.File
 }
 
 func (l *playbackLock) acquire() error {
@@ -23,7 +27,11 @@ func (l *playbackLock) acquire() error {
 	if err != nil {
 		return err
 	}
-	err = syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &syscall.Flock_t{Type: syscall.F_WRLCK})
+	lock := syscall.Flock_t{Type: syscall.F_WRLCK}
+	if l.externalDisplay {
+		lock.Len = 1
+	}
+	err = syscall.FcntlFlock(f.Fd(), syscall.F_SETLK, &lock)
 	if err != nil {
 		f.Close()
 		return err
@@ -56,7 +64,11 @@ func (c *sharedController) playbackHandoff(ctx context.Context, s receiverState,
 		c.playbackPausedNative = true
 		return lockErr // The button or voice transport already sent the explicit pause.
 	}
+	started := time.Now()
 	err := c.native.Pause(ctx)
+	if c.device.Model == "mango" {
+		aliceButtonDebug("native: playback pause submitted=%t ms=%d", err == nil, time.Since(started).Milliseconds())
+	}
 	c.native.Stop() // Release the CLI, even if the request timed out. Never resume playback.
 	if err != nil {
 		c.playbackRetryAt = now.Add(3 * time.Second)

@@ -32,5 +32,11 @@ func (p stationProfile) latencyOffset() float64 {
 	if p.timingMode == timingSynchronized {
 		return 0
 	}
+	// On Street a 359 ms sender stall drained the 250 ms reserve.
+	// Keep 650 ms with a 1.75 s sender, ahead of the fixed 100 ms
+	// backend. Do not enlarge the shared 160 ms hardware buffer.
+	if len(p.models) == 1 && p.models[0] == "mango" {
+		return -1.1
+	}
 	return -1.7
 }
